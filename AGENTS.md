@@ -50,7 +50,7 @@ Both navbar widgets (Past Reports calendar, SOURCES LIST) share one overlay cont
 
 - **Archetype**: Monitor — density and glanceability over marketing elements; no centered hero or CTA buttons; the feed starts immediately below the header.
 - **Visuals**: deep charcoal/black with grid/scanline overlays; neon cyan `#00B2FF` for data/labels, neon orange `#FF5E00` for headlines/alerts; Orbitron for headers/accents, Rajdhani for body text.
-- **Composition**: fixed navbar `z-index: 1000` with `backdrop-filter: blur`; `.main-container` top margin ≈100px so the navbar never covers the "Security Intelligence" header.
+- **Composition**: fixed navbar `z-index: 1000` with `backdrop-filter: blur`; brand is fluid (`clamp(0.55rem, 2.2vw, 24px)`, nowrap) so the navbar never exceeds ~90px at any width; `.main-container` top margin 100px (120px at ≤768px) so the navbar never covers the "Security Intelligence" header; widget overlay panels cap at `max-height: calc(100vh - 24px)` with scroll for short landscape viewports.
 
 ## Versioning
 
