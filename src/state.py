@@ -1,15 +1,19 @@
 """Tiny shared state persistence for the pipeline (Deliverable 3).
 
 Writes data/.state.json with:
-  {"last_successful_run": iso, "last_run_stories": N, "last_run_pool_size": N}
+  {"last_successful_run": iso, "last_run_stories": N, "last_run_pool_size": N,
+   "pool_date": "YYYY-MM-DD"}
 
-gather.py records last_successful_run / last_run_pool_size; bot.py records
-last_run_stories. load_state tolerates a missing or corrupt file (returns {}).
+gather.py records last_successful_run / last_run_pool_size / pool_date (the
+local day of the pool currently on disk — gather uses it to auto-append to
+that pool on a same-day re-run); bot.py records last_run_stories.
+load_state tolerates a missing or corrupt file (returns {}).
 """
 import json
 import os
 
-KEYS = ("last_successful_run", "last_run_stories", "last_run_pool_size")
+KEYS = ("last_successful_run", "last_run_stories", "last_run_pool_size",
+        "pool_date")
 
 
 def load_state(path):

@@ -5,10 +5,19 @@ Fetches every non-null feed in sources.yaml (ThreadPoolExecutor, 6 workers,
 25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON special case,
 filters by the lookback window, dedupes normalized URLs, and writes
 data/articles_pool.json and data/gather_report.json, then updates
-data/seen_urls.json and records last_successful_run in data/.state.json
-(unless --keep-state, which reads state for dedupe/windowing but writes
-neither). Per-source errors are
+data/seen_urls.json and records last_successful_run plus pool_date in
+data/.state.json (unless --keep-state, which reads state for
+dedupe/windowing but writes neither). Per-source errors are
 reported, never fatal (exit 0).
+
+Same-day auto-append (no flag): a normal run that finds pool_date in
+.state.json equal to today's local date (and a parseable pool on disk)
+appends to that day's pool instead of replacing it — existing entries and
+their ids are preserved byte-identical (cluster files stay valid), new
+articles continue the id sequence, and the window start is clamped to
+local midnight of that day. --keep-state skips the merge (it writes a
+standalone delta pool and touches no state/seen); --force-full still
+means a fresh pool, a cleared seen list, and reassigned ids.
 """
 import argparse
 import concurrent.futures
@@ -373,14 +382,56 @@ def compute_window(now_dt, state_data, lookback_hours, force_full):
     return now_dt - timedelta(hours=DEFAULT_LOOKBACK_HOURS), float(DEFAULT_LOOKBACK_HOURS)
 
 
-def assign_ids(articles):
-    def sort_key(a):
-        dt = parse_date(a["published"]) or datetime.min.replace(tzinfo=timezone.utc)
-        return (dt, a["url"])
-    ordered = sorted(articles, key=sort_key, reverse=True)
-    return [{"id": "a{:03d}".format(i), "source": a["source"], "title": a["title"],
+def local_date(dt):
+    """Local calendar day (YYYY-MM-DD) of a tz-aware datetime."""
+    return dt.astimezone().strftime("%Y-%m-%d")
+
+
+def local_midnight(dt):
+    """Start of dt's local calendar day, as a tz-aware datetime."""
+    local = dt.astimezone()
+    return local.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _id_sort_key(a):
+    dt = parse_date(a["published"]) or datetime.min.replace(tzinfo=timezone.utc)
+    return (dt, a["url"])
+
+
+def assign_ids(articles, start_id=1):
+    ordered = sorted(articles, key=_id_sort_key, reverse=True)
+    return [{"id": "a{:03d}".format(start_id + i), "source": a["source"], "title": a["title"],
              "url": a["url"], "published": a["published"], "summary": a["summary"]}
-            for i, a in enumerate(ordered, 1)]
+            for i, a in enumerate(ordered)]
+
+
+def merge_pool(existing, new_articles):
+    """Same-day append: existing entries are kept untouched (byte-identical,
+    ids included); new articles get ids continuing after the highest
+    existing numeric id, ordered by the same key assign_ids uses. The
+    merged list is existing + new."""
+    highest = 0
+    for entry in existing:
+        m = re.fullmatch(r"a(\d+)", str(entry.get("id", "")))
+        if m:
+            highest = max(highest, int(m.group(1)))
+    return list(existing) + assign_ids(new_articles, start_id=highest + 1)
+
+
+def load_pool(path):
+    """Return the articles list from an articles_pool.json, or None when the
+    file is missing/unparseable/shaped-unexpectedly (same-day mode then
+    falls back to a fresh pool)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
+        return None
+    for entry in data["articles"]:
+        if not isinstance(entry, dict) or "id" not in entry or "url" not in entry:
+            return None
+    return data["articles"]
 
 
 # -------------------------------------------------------------------- outputs
@@ -467,6 +518,7 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         now_fn=None, keep_state=False):
     run_started = time.monotonic()
     now_dt = now_dt or datetime.now(timezone.utc)
+    data_dir = Path(data_dir)
     config_text = Path(config_path).read_text(encoding="utf-8")
     parsed = parse_sources_yaml(config_text)
     sources = []
@@ -474,6 +526,31 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         sources.extend(parsed["sources"][category])
     state_data = state.load_state(state_path)
     start_dt, hours = compute_window(now_dt, state_data, lookback_hours, force_full)
+
+    # Same-day auto-append (no flag): a normal second-or-later run of the
+    # same local day grows the existing pool instead of replacing it, so the
+    # pool ids today's cluster file references stay valid. --keep-state
+    # (exploratory) and --force-full skip it; a missing/unparseable pool
+    # falls back to fresh.
+    today = local_date(now_dt)
+    same_day = (not force_full and not keep_state
+                and state_data.get("pool_date") == today)
+    existing_pool = []
+    if same_day:
+        loaded_pool = load_pool(data_dir / "articles_pool.json")
+        if loaded_pool is None:
+            same_day = False
+        else:
+            existing_pool = loaded_pool
+    mode = "same-day-append" if same_day else "fresh"
+    if same_day:
+        # "New since the previous run" means new *today*: clamp the window
+        # start to local midnight (seen_urls still drops anything re-served
+        # by the feeds from earlier in the day).
+        midnight = local_midnight(now_dt)
+        if midnight > start_dt:
+            start_dt = midnight
+            hours = round((now_dt - start_dt).total_seconds() / 3600, 1)
 
     # App config is optional: a missing file just means defaults
     # (logging on, 7-day retention) — sources.yaml is the only required one.
@@ -485,9 +562,9 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         logutil.rotate_logs(log_dir, retention)
     logger = logutil.GatherLogger(log_dir, logging_on, now_fn=now_fn)
     logger.info(
-        "START window_start={} hours={} force_full={} sources={} "
+        "START window_start={} hours={} force_full={} mode={} sources={} "
         "sources_yaml={} log_file={} retention_days={} logging={}".format(
-            iso_utc(start_dt), hours, force_full, len(sources), config_path,
+            iso_utc(start_dt), hours, force_full, mode, len(sources), config_path,
             logutil.daily_log_path(log_dir, now_dt), retention, logging_on))
 
     progresser = _Progress(len(sources), progress)
@@ -549,9 +626,16 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         # Failure detail is logged the moment the fetch fails (completion
         # loop above), so a hung pool still leaves every finished error on disk.
 
-    pool_articles = assign_ids(kept)
+    if same_day:
+        logger.info(
+            "phase=collect mode=same-day-append existing={} new={}".format(
+                len(existing_pool), len(kept)))
 
-    data_dir = Path(data_dir)
+    if same_day:
+        pool_articles = merge_pool(existing_pool, kept)
+    else:
+        pool_articles = assign_ids(kept)
+
     data_dir.mkdir(parents=True, exist_ok=True)
     generated_at = iso_utc(now_dt)
     (data_dir / "articles_pool.json").write_text(
@@ -559,6 +643,7 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
                    indent=2) + "\n", encoding="utf-8")
     (data_dir / "gather_report.json").write_text(
         json.dumps({"generated_at": generated_at, "lookback_hours": hours,
+                    "mode": mode, "new_articles": len(kept),
                     "sources": [{"name": s.get("name"), "feed": s.get("feed"),
                                  "status": per_source[s.get("name")][0],
                                  "count": per_source[s.get("name")][1],
@@ -568,7 +653,9 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
                    indent=2) + "\n", encoding="utf-8")
     if keep_state:
         # Exploratory run: dedupe/windowing above still used the state, but
-        # nothing is written back — pool URLs stay re-discoverable.
+        # nothing is written back — pool URLs stay re-discoverable. Same-day
+        # mode is skipped too, so the pool is a standalone delta, never a
+        # merge into the day's pool.
         logger.info("STATE KEPT: seen_urls.json and .state.json left "
                     "unchanged (--keep-state)")
     else:
@@ -577,27 +664,31 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
 
         state_data["last_successful_run"] = generated_at
         state_data["last_run_pool_size"] = len(pool_articles)
+        state_data["pool_date"] = today
         state.save_state(state_path, state_data)
 
     statuses = [per_source[s.get("name")][0] for s in sources]
     elapsed_s = time.monotonic() - run_started
     logger.info(
-        "END pool={} ok={} err={} skip={} elapsed_s={:.1f} pool_file={} "
+        "END pool={} ok={} err={} skip={} new={} elapsed_s={:.1f} pool_file={} "
         "report_file={}".format(
             len(pool_articles), statuses.count("ok"), statuses.count("error"),
-            statuses.count("skipped"), elapsed_s,
+            statuses.count("skipped"), len(kept), elapsed_s,
             data_dir / "articles_pool.json", data_dir / "gather_report.json"))
     logger.close()
 
-    contributing = len({a["source"] for a in pool_articles})
+    contributing = len({a["source"] for a in kept})
     for src in sources:
         status, count, _, error, _ = results[src.get("name")]
         line = "{:<36} {:<8} {:>4}".format(src.get("name") or "?", status, count)
         if error:
             line += "  {}".format(error)
         print(line)
-    print("POOL: {} articles from {}/{} sources".format(
-        len(pool_articles), contributing, len(sources)))
+    pool_line = "POOL: {} articles from {}/{} sources".format(
+        len(pool_articles), contributing, len(sources))
+    if same_day:
+        pool_line += " ({} new this run)".format(len(kept))
+    print(pool_line)
     if keep_state:
         print("NOTE: --keep-state: dedupe state left unchanged "
               "(seen_urls.json, .state.json not written)", file=sys.stderr)
@@ -614,7 +705,8 @@ def main(argv=None):
     parser.add_argument("--keep-state", action="store_true",
                         help="read state for dedupe/windowing but leave "
                              "seen_urls.json and .state.json untouched "
-                             "(exploratory runs; pool URLs stay re-discoverable)")
+                             "(exploratory runs; pool URLs stay re-discoverable, "
+                             "and the same-day pool append is skipped)")
     parser.add_argument("--app-config", default=str(DEFAULT_APP_CONFIG),
                         help="app config path (logging settings)")
     parser.add_argument("--no-progress", action="store_true",

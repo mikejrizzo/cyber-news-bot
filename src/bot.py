@@ -27,7 +27,10 @@ securitynews/<date>.html path (or out_dir/securitynews/<date>.html when the
 out_dir kwarg is set), validates the staged file on disk, then deletes it —
 the publish repo is left untouched. --publish is opt-in and runs the full
 publish flow (stage -> validate -> archive sweep -> indexes/manifest ->
-commit + push) against the GitHub Pages repo.
+commit + push) against the GitHub Pages repo. With `auto_publish: false` in
+config.yaml, --publish does everything except commit/push: the validated
+content stays on disk, staged, and a banner prints the exact commands for a
+human to review, commit and push (exit 0).
 """
 import argparse
 import json
@@ -36,19 +39,22 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import shell_check
 import state
-from config import ConfigError, load_config, parse_config, read_version
+from config import (ConfigError, auto_publish_enabled, load_config,
+                    read_version)
+
+# Presentation layer (template, widgets, SOURCES LIST collector);
+# build_html/TEMPLATES are re-exported so callers keep importing bot.
+from page_shell import (DATA_DIR, DEFAULT_POOL, TEMPLATES, build_html,
+                        collect_sources_data)
 
 REPO_DIR = Path(__file__).resolve().parent.parent  # repo root (this file lives in src/)
 CONFIG_PATH = str(REPO_DIR / "config.yaml")
-TEMPLATE_DIR = str(REPO_DIR / "templates/electric-xtra")
 PUBLISH_REPO_ENV = "CYBER_NEWS_PUBLISH_REPO"  # overrides config publish_repo
-DATA_DIR = REPO_DIR / "data"
-DEFAULT_POOL = str(DATA_DIR / "articles_pool.json")
 STATE_PATH = str(DATA_DIR / ".state.json")
 
 DEFAULT_MIN_STORIES = 6
@@ -309,330 +315,8 @@ def rank_stories(resolved, clusters, pool_index):
     return ordered
 
 
-# ------------------------------------------------------------------ render
-# B1: calendar widget. The navbar button line and this block (markup, CSS,
-# JS) are the only additive pieces; shell_check.py strips the widget block
-# and the button line before hashing the shell. The page date is carried on
-# the button as data-page-date (JS falls back to the filename, then the
-# client date).
-WIDGET_CSS = """
-        /* B1: past-reports calendar widget (panel z-index 1100) */
-        #briefing-widget-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: center; justify-content: center; }
-        #briefing-widget-overlay.open { display: flex; }
-        #briefing-widget-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; width: 340px; max-width: calc(100vw - 32px); font-family: 'Rajdhani', sans-serif; color: #ccc; }
-        .bw-titlebar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-        .bw-titlebar span { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }
-        #bw-close { background: transparent; border: 1px solid #FF5E00; color: #FF5E00; cursor: pointer; padding: 2px 9px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; transition: 0.3s; }
-        .bw-controls { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-        .bw-controls button { background: transparent; border: 1px solid #00B2FF; color: #00B2FF; width: 34px; height: 34px; cursor: pointer; font-size: 1.1rem; transition: 0.3s; }
-        .bw-controls button:not(:disabled):hover { background: #00B2FF; color: #000; }
-        .bw-controls button:disabled { opacity: 0.3; cursor: default; }
-        #bw-monthlabel { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #fff; text-transform: uppercase; letter-spacing: 1px; }
-        #bw-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
-        .bw-dow { font-family: 'Orbitron', sans-serif; font-size: 0.6rem; color: #00B2FF; text-align: center; text-transform: uppercase; padding: 4px 0; }
-        .bw-day { font-size: 0.85rem; text-align: center; color: #555; padding: 2px 0; }
-        .bw-day a { display: block; color: #00B2FF; text-decoration: none; border: 1px solid rgba(0, 178, 255, 0.4); padding: 5px 0; transition: 0.3s; }
-        .bw-day a:hover { background: #00B2FF; color: #000; }
-        .bw-day.bw-today { color: #FF5E00; }
-        .bw-day.bw-today a { border-color: #FF5E00; color: #FF5E00; }
-        .bw-day.bw-today a:hover { color: #000; }
-        .bw-day.bw-today.bw-bare { border: 1px solid #FF5E00; }
-        #bw-status { color: #FF5E00; font-size: 0.8rem; text-align: center; margin-top: 12px; min-height: 1em; }
-"""
-
-WIDGET_HTML = """    <div id="briefing-widget-overlay">
-        <div id="briefing-widget-panel">
-            <div class="bw-titlebar"><span>Past Reports</span><button id="bw-close" type="button">✕</button></div>
-            <div class="bw-controls"><button id="bw-prev" type="button">‹</button><span id="bw-monthlabel"></span><button id="bw-next" type="button">›</button></div>
-            <div id="bw-grid"></div>
-            <p id="bw-status"></p>
-        </div>
-    </div>"""
-
-WIDGET_JS = r"""
-(function () {
-    "use strict";
-    var MONTHS = ["January", "February", "March", "April", "May", "June",
-                  "July", "August", "September", "October", "November", "December"];
-    var DOW = ["S", "M", "T", "W", "T", "F", "S"];
-    var btn = document.getElementById("past-reports-btn");
-    var overlay = document.getElementById("briefing-widget-overlay");
-    var grid = document.getElementById("bw-grid");
-    var label = document.getElementById("bw-monthlabel");
-    var prevBtn = document.getElementById("bw-prev");
-    var nextBtn = document.getElementById("bw-next");
-    var closeBtn = document.getElementById("bw-close");
-    var status = document.getElementById("bw-status");
-    if (!btn || !overlay || !grid || !label || !prevBtn || !nextBtn || !closeBtn || !status) {
-        return;
-    }
-    var reportMap = null;  // {"YYYY-MM-DD": url} from the reports.json manifest
-    var earliest = null;   // "YYYY-MM" of the earliest manifest report
-    var view = { y: 0, m: 0 };  // month currently shown (set on first open)
-    var todayStr = "";     // the page's own date (YYYY-MM-DD)
-
-    function pad(n) { return (n < 10 ? "0" : "") + n; }
-    function toKey(y, m, d) { return y + "-" + pad(m + 1) + "-" + pad(d); }
-    function monthKey(y, m) { return y + "-" + pad(m + 1); }
-
-    function clientNow() {
-        var d = new Date();
-        return { y: d.getFullYear(), m: d.getMonth() };
-    }
-
-    // Today = the page's own date: data-page-date emitted by bot.py from
-    // --date, then the dated filename, then the client date.
-    function pageToday() {
-        var attr = btn.getAttribute("data-page-date");
-        if (attr && /^\d{4}-\d{2}-\d{2}$/.test(attr)) { return attr; }
-        var m = (location.pathname || "").match(/(\d{4}-\d{2}-\d{2})\.html?(\?|$)/);
-        if (m) { return m[1]; }
-        var d = new Date();
-        return toKey(d.getFullYear(), d.getMonth(), d.getDate());
-    }
-
-    function loadManifest() {
-        var url = window.BRIEFING_MANIFEST_URL || "/reports.json";
-        fetch(url, { cache: "no-store" })
-            .then(function (resp) {
-                if (!resp.ok) { throw new Error("HTTP " + resp.status); }
-                return resp.json();
-            })
-            .then(function (data) {
-                reportMap = {};
-                earliest = null;
-                (data.reports || []).forEach(function (r) {
-                    if (!r || typeof r.date !== "string" || !r.url) { return; }
-                    reportMap[r.date] = r.url;
-                    var ym = r.date.slice(0, 7);
-                    if (earliest === null || ym < earliest) { earliest = ym; }
-                });
-                status.textContent = "";
-                render();
-            })
-            .catch(function () {
-                reportMap = null;
-                status.textContent = "manifest unavailable when previewing locally";
-            });
-    }
-
-    // buildCalendar renders the month grid (Sun-first) for (year, month) as
-    // an HTML string: days that have a report are cyan links to the
-    // manifest url, days without one are plain grey text, and the cell for
-    // todayStr gets the bw-today highlight.
-    function buildCalendar(year, month, todayStr) {
-        var html = "";
-        DOW.forEach(function (dow) {
-            html += '<span class="bw-dow">' + dow + "</span>";
-        });
-        var firstWeekday = new Date(year, month, 1).getDay();
-        var daysInMonth = new Date(year, month + 1, 0).getDate();
-        for (var blank = firstWeekday; blank > 0; blank--) {
-            html += '<span class="bw-day bw-empty"></span>';
-        }
-        for (var day = 1; day <= daysInMonth; day++) {
-            var key = toKey(year, month, day);
-            var url = reportMap ? reportMap[key] : null;
-            // bw-bare marks day cells without a report link: today's cell is
-            // a plain span, so it gets its own highlight box (the <a> cells
-            // already draw the box via .bw-day.bw-today a).
-            var cls = "bw-day" + (key === todayStr ? " bw-today" : "")
-                + (url ? "" : " bw-bare");
-            var inner = url
-                ? '<a href="' + url + '">' + day + "</a>"
-                : "<span>" + day + "</span>";
-            html += '<span class="' + cls + '">' + inner + "</span>";
-        }
-        return html;
-    }
-
-    function render() {
-        var now = clientNow();
-        var shown = monthKey(view.y, view.m);
-        prevBtn.disabled = earliest !== null && shown <= earliest;
-        nextBtn.disabled = shown >= monthKey(now.y, now.m);
-        label.textContent = MONTHS[view.m] + " " + view.y;
-        grid.innerHTML = reportMap ? buildCalendar(view.y, view.m, todayStr) : "";
-    }
-
-    function openWidget() {
-        todayStr = pageToday();
-        if (view.y === 0) {
-            var now = clientNow();
-            view = { y: now.y, m: now.m };
-        }
-        overlay.classList.add("open");
-        if (reportMap === null && status.textContent === "") {
-            loadManifest();
-        }
-        render();
-    }
-
-    function closeWidget() {
-        overlay.classList.remove("open");
-    }
-
-    btn.addEventListener("click", function () {
-        if (overlay.classList.contains("open")) { closeWidget(); } else { openWidget(); }
-    });
-    closeBtn.addEventListener("click", closeWidget);
-    overlay.addEventListener("click", function (e) {
-        if (e.target === overlay) { closeWidget(); }
-    });
-    document.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") { closeWidget(); }
-    });
-    prevBtn.addEventListener("click", function () {
-        view.m -= 1;
-        if (view.m < 0) { view.m = 11; view.y -= 1; }
-        render();
-    });
-    nextBtn.addEventListener("click", function () {
-        view.m += 1;
-        if (view.m > 11) { view.m = 0; view.y += 1; }
-        render();
-    });
-})();
-"""
-
-
-def build_html(news_json, config, date_str=None):
-    # Optional: --date overrides the report date shown in the page header.
-    # Default call renders exactly as before (today's date).
-    if date_str is None:
-        date_str = datetime.now().strftime("%Y-%m-%d")
-    
-    def gen_link(s):
-        return (f'<li style="margin-bottom: 8px; display: flex; align-items: baseline; gap: 8px;">'
-                f'<span style="color: #00B2FF; font-size: 0.7rem; font-family: \'Orbitron\', sans-serif; white-space: nowrap; text-transform: uppercase;">[{s["name"]}]</span>'
-                f'<a href="{s["url"]}" target="_blank" rel="noopener noreferrer" style="color: #FF5E00; text-decoration: none; font-size: 0.9rem; font-family: \'Rajdhani\', sans-serif;">{s["title"]}</a>'
-                f'</li>')
-
-    content_html = ""
-    for item in news_json:
-        sources = item['sources']
-        primary = sources[:5]
-        additional = sources[5:]
-        
-        primary_html = "".join([gen_link(s) for s in primary])
-        additional_html = "".join([gen_link(s) for s in additional])
-        
-        additional_section = ""
-        if len(sources) > 5:
-            additional_section = f'''
-            <div style="margin-top: 15px;">
-                <button onclick="this.nextElementSibling.style.display = this.nextElementSibling.style.display === \'none\' ? \'block\' : \'none';" 
-                        style="background: transparent; border: 1px solid #00B2FF; color: #00B2FF; padding: 4px 12px; cursor: pointer; font-family: \'Orbitron\', sans-serif; font-size: 0.6rem; text-transform: uppercase; transition: 0.3s;"
-                        onmouseover="this.style.background='#00B2FF'; this.style.color='#000'" 
-                        onmouseout="this.style.background='transparent'; this.style.color='#00B2FF'">
-                    Show additional sources
-                </button>
-                <ul style="display: none; list-style: none; padding: 10px 0; margin: 10px 0; border-left: 2px solid #FF5E00; padding-left: 15px;">
-                    {additional_html}
-                </ul>
-            </div>
-            '''
-            
-        # B2: additive TOP INTEL badge + accent wrapper for the top-ranked
-        # story only; both are absent (empty strings) for unranked input, so
-        # the approved card markup stays byte-identical.
-        top_intel = bool(item.get("top_intel"))
-        top_badge = (
-            '<span style="font-family: \'Orbitron\', sans-serif; font-size: 0.6rem; font-weight: 700; '
-            'color: #000; background: #00B2FF; border: 1px solid #FF5E00; padding: 3px 8px; '
-            'text-transform: uppercase; letter-spacing: 1px; white-space: nowrap; align-self: center; '
-            'margin-left: 10px;">TOP INTEL</span>'
-            if top_intel else "")
-        accent_open = ('<div style="position: relative; border: 1px solid #00B2FF; '
-                       'box-shadow: 0 0 24px rgba(0,178,255,0.3); padding: 2px;">'
-                       if top_intel else "")
-        accent_close = "</div>" if top_intel else ""
-
-        content_html += f'''
-        {accent_open}<div style="background: rgba(26,26,26,0.8); border: 1px solid #333; border-left: 4px solid #FF5E00; padding: 20px; margin-bottom: 20px; transition: border-color 0.3s;" onmouseover="this.style.borderColor='#00B2FF'" onmouseout="this.style.borderColor='#333'">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px;">
-                <h3 style="color: #FF5E00; text-transform: uppercase; font-family: \'Orbitron\', sans-serif; font-size: 1.4rem; margin: 0; max-width: 85%;">{item['headline']}</h3>
-                {top_badge}<span style="font-family: \'Orbitron\', sans-serif; font-size: 0.7rem; color: #00B2FF; background: rgba(0,178,255,0.1); padding: 2px 8px; border: 1px solid #00B2FF;">{len(sources)} SRC</span>
-            </div>
-            <p style="color: #ccc; font-family: \'Rajdhani\', sans-serif; font-size: 1.1rem; line-height: 1.5; margin-bottom: 15px;">{item['summary']}</p>
-            <div style="display: flex; flex-direction: column; gap: 10px;">
-                <span style="font-size: 0.7rem; color: #00B2FF; text-transform: uppercase; font-family: \'Orbitron\', sans-serif;">Verified Sources:</span>
-                <ul style="list-style: none; padding: 0; margin: 0;">
-                    {primary_html}
-                </ul>
-                {additional_section}
-            </div>
-        </div>{accent_close}
-        '''
-
-    with open(os.path.join(TEMPLATE_DIR, "templatemo-electric-xtra.css"), 'r') as f:
-        css = f.read()
-    with open(os.path.join(TEMPLATE_DIR, "templatemo-electric-scripts.js"), 'r') as f:
-        js = f.read()
-    
-    full_html = f'''<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Daily Intel Briefing | {date_str}</title>
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Rajdhani:wght@300;400;500;700&display=swap" rel="stylesheet">
-    <style>
-        {css}
-        body {{ background-color: #050505 !important; color: #ccc !important; font-family: 'Rajdhani', sans-serif !important; margin: 0; padding: 0; }}
-        .grid-bg, .gradient-overlay, .scanlines {{ position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; }}
-        #navbar {{ position: fixed !important; top: 0; left: 0; width: 100%; z-index: 1000 !important; background: rgba(0,0,0,0.9) !important; backdrop-filter: blur(10px); border-bottom: 1px solid #00B2FF !important; padding: 10px 0 !important; }}
-        .nav-container {{ max-width: 1100px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; padding: 0 20px; }}
-        .logo-text {{ font-family: 'Orbitron', sans-serif !important; font-weight: 900 !important; color: #00B2FF !important; letter-spacing: 2px !important; }}
-        .main-container {{ max-width: 1100px; margin: 100px auto 40px auto; padding: 0 20px; position: relative; z-index: 10; }}
-        .page-header {{ border-left: 4px solid #FF5E00; padding-left: 20px; margin-bottom: 40px; }}
-        .page-header h1 {{ font-family: 'Orbitron', sans-serif; font-size: 2rem; color: #fff; margin: 0; text-transform: uppercase; letter-spacing: 3px; }}
-        .page-header p {{ font-family: 'Orbitron', sans-serif; font-size: 0.9rem; color: #00B2FF; margin: 5px 0 0 0; text-transform: uppercase; }}
-        footer {{ text-align: center; padding: 40px 0; font-family: 'Orbitron', sans-serif; font-size: 0.7rem; color: #666; border-top: 1px solid #222; margin-top: 60px; }}
-    </style>
-</head>
-<body>
-    <div class="grid-bg"></div><div class="gradient-overlay"></div><div class="scanlines"></div>
-    <nav id="navbar">
-        <div class="nav-container">
-            <a href="#" class="logo-link" style="text-decoration: none; display: flex; align-items: center; gap: 10px;">
-                <svg width="30" height="30" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-                    <polygon points="20,2 38,14 38,26 20,38 2,26 2,14" fill="none" stroke="#00B2FF" stroke-width="2"/>
-                    <circle cx="20" cy="20" r="3" fill="#FF5E00"/>
-                </svg>
-                <span class="logo-text">DAILY INTEL BRIEFING</span>
-            </a>
-            <button id="past-reports-btn" type="button" data-page-date="{date_str}" style="background: transparent; border: 1px solid #00B2FF; color: #00B2FF; padding: 6px 14px; cursor: pointer; font-family: 'Orbitron', sans-serif; font-size: 0.65rem; letter-spacing: 1px; text-transform: uppercase; transition: 0.3s;" onmouseover="this.style.background='#00B2FF'; this.style.color='#000'" onmouseout="this.style.background='transparent'; this.style.color='#00B2FF'">PAST REPORTS</button>
-        </div>
-    </nav>
-    <div class="main-container">
-        <div class="page-header">
-            <h1>Security Intelligence</h1>
-            <p>Operational Report // {date_str}</p>
-        </div>
-        <div class="intel-feed">{content_html}</div>
-    </div>
-    <footer>Generated by Mike's Daily Security News Bot</footer>
-    <!--BRIEFING-WIDGET-->
-    <style>
-{WIDGET_CSS}
-    </style>
-    {WIDGET_HTML}
-    <script>
-{WIDGET_JS}
-    </script>
-    <!--/BRIEFING-WIDGET-->
-    <script>{js}</script>
-</body>
-</html>'''
-    return full_html
-
-
-TEMPLATES = {
-    "cyberpunk-neon": build_html,
-}
-
-
+# --------------------------------------------------------------- templates
+# Template callables live in page_shell (TEMPLATES registry there).
 def get_template(name):
     try:
         return TEMPLATES[name]
@@ -694,7 +378,8 @@ def resolve_publish_root(config, flag_root=None):
     return root
 
 
-def publish_to_github(html_content, date_str, root, story_count=None):
+def publish_to_github(html_content, date_str, root, story_count=None,
+                      auto_publish=True):
     """Publish flow against the GitHub Pages repo at root. The FILE WRITTEN TO
     DISK is the file that gets validated:
 
@@ -705,13 +390,17 @@ def publish_to_github(html_content, date_str, root, story_count=None):
       4. ONLY after validation passes: archive sweep (git mv), byte-identical
          securitynews/index.html, root meta-refresh index.html, reports.json
       5. dirt guard: nothing but the touched paths may be dirty
-      6. git add / commit / push
+      6. git add, then commit / push — or, when auto_publish is false
+         (config.yaml), stop right after the git add: everything stays on
+         disk and staged, and a banner prints the human review/commit/push
+         commands (still (0, [])).
 
     Returns (exit_code, reasons): (0, []) on success (incl. idempotent
-    no-change), (4, [...]) staged validation failed, (1, [...]) any
-    git/staging/dirt failure. A push failure after a successful commit keeps
-    the commit (loud error, (1, [...])). Every other failure rolls back
-    exactly what this run changed (no git reset --hard / git clean)."""
+    no-change and stage-only staging), (4, [...]) staged validation failed,
+    (1, [...]) any git/staging/dirt failure. A push failure after a
+    successful commit keeps the commit (loud error, (1, [...])). Every other
+    failure rolls back exactly what this run changed (no git reset --hard /
+    git clean)."""
     root = os.path.expanduser(str(root))
     res = _run_git(root, "rev-parse", "--is-inside-work-tree")
     if res.returncode != 0 or res.stdout.strip() != "true":
@@ -825,17 +514,24 @@ def publish_to_github(html_content, date_str, root, story_count=None):
         if not line.strip():
             continue
         # "XY PATH" or "XY ORIG -> PATH" (staged renames)
+        xy = line[:2]
         parts = line[3:].split(" -> ")
+        # A previous stage-only run may still own fully staged, worktree-clean
+        # paths (Y blank, X set) from the same day; re-running must re-stage
+        # them, so that residue is expected dirt. Stage-only never commits,
+        # so this cannot sweep foreign content into a commit; with
+        # auto_publish the guard is exactly as strict as it ever was.
+        re_staged = not auto_publish and xy[0] != " " and xy[1] == " "
         for part in parts:
             if part.endswith(".DS_Store") or part.endswith(".pyc"):
                 continue
-            if part not in touched:
+            if part not in touched and not re_staged:
                 stray.append(part)
     if stray:
         return fail(1, ["unexpected changes in publish paths: "
                         + ", ".join(sorted(set(stray)))], rollback=True)
 
-    # --- 6. Stage, commit, push current branch ------------------------------
+    # --- 6. Stage, then commit/push — or stop staged (auto_publish false) ---
     res = _run_git(root, "add", "-A", *specs)
     if res.returncode != 0:
         return fail(1, ["git add failed: " + res.stderr.strip()], rollback=True)
@@ -845,6 +541,19 @@ def publish_to_github(html_content, date_str, root, story_count=None):
         return fail(1, ["git status failed: " + res.stderr.strip()],
                     rollback=True)
     if res.stdout.strip():
+        if not auto_publish:
+            # Stage-only: the validated content STAYS on disk and staged
+            # (this is not dry-run); a human reviews and publishes it.
+            staged = set()
+            for line in res.stdout.splitlines():
+                if line.strip():
+                    staged.update(p for p in line[3:].split(" -> ") if p)
+            print("STAGED ONLY (auto_publish: false): {} paths staged in {}. "
+                  "Review with `git -C {} diff --cached`, then `git -C {} "
+                  "commit -m 'Publish security news report {}'` and "
+                  "`git -C {} push`.".format(len(staged), root, root, root,
+                                             date_str, root))
+            return (0, [])
         res = _run_git(root, "commit", "-m",
                        "Publish security news report {}".format(date_str))
         if res.returncode != 0:
@@ -939,6 +648,67 @@ def _roll_back_publish(root, sec_dir, arc_dir, sec_dir_existed,
               file=sys.stderr)
 
 
+GENERATED_AT_ATTR_RE = re.compile(r'data-generated-at="([^"]+)"')
+
+
+def existing_generated_at(stage_root, date_str):
+    """The generation instant already embedded in this date's staged or
+    published page, or None. An identical re-run (stage-only follow-up, retry
+    after a failed push, same-day re-issue) must render byte-identical so the
+    publish flow hits its no-change path — reusing the stamp from the page
+    being re-rendered is what keeps that true. A first-time render (no file,
+    no stamp, unparsable stamp) returns None so build_html stamps now()."""
+    if not stage_root:
+        return None
+    path = Path(stage_root) / "securitynews" / (date_str + ".html")
+    if not path.is_file():
+        return None
+    try:
+        match = GENERATED_AT_ATTR_RE.search(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    if not match:
+        return None
+    try:
+        return datetime.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def build_page(template, resolved, config, date_str, stage_root, fresh_at,
+               sources_data):
+    """Render this run's page, picking the generated-at stamp content-aware.
+
+    Same-day re-run semantics: when the freshly rendered page is identical
+    to this date's staged/published page APART FROM the generated-at span
+    (attribute + fallback text; same normalization shell_check applies),
+    keep that page's stamp so the bytes stay identical and the publish flow
+    hits its no-change path. If anything else differs (different clusters,
+    different SOURCES LIST rows), stamp `fresh_at` so the regenerated page
+    truthfully shows when it was rebuilt. No existing page, or one with no
+    parsable stamp, stamps `fresh_at`. Deterministic given `fresh_at`;
+    costs at most one extra render (only on a real content change).
+    Returns (generated_at, html).
+    """
+    def render(at):
+        return template(resolved, config, date_str, generated_at=at,
+                        sources_data=sources_data)
+
+    existing_at = existing_generated_at(stage_root, date_str)
+    if existing_at is None:
+        return fresh_at, render(fresh_at)
+    html = render(existing_at)
+    path = Path(stage_root) / "securitynews" / (date_str + ".html")
+    try:
+        existing_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return existing_at, html
+    if shell_check.GENERATED_AT_RE.sub("GENERATED_AT", existing_text) \
+            == shell_check.GENERATED_AT_RE.sub("GENERATED_AT", html):
+        return existing_at, html
+    return fresh_at, render(fresh_at)
+
+
 # --------------------------------------------------------------------- main
 def main(argv=None, out_dir=None):
     parser = argparse.ArgumentParser(
@@ -976,13 +746,19 @@ def main(argv=None, out_dir=None):
                       help="stage + validate the report at the publish root, "
                            "then delete it; leaves the repo untouched (default)")
     mode.add_argument("--publish", action="store_true", default=False,
-                      help="write to the GitHub Pages repo and push (opt-in)")
+                      help="write to the GitHub Pages repo and push (opt-in; "
+                           "with `auto_publish: false` in config.yaml, stops "
+                           "after git add and prints the manual commit/push "
+                           "commands instead)")
     args = parser.parse_args(argv)
 
     try:
         date_str = (validate_report_date(args.date) if args.date is not None
                     else datetime.now().strftime("%Y-%m-%d"))
         config = load_config(args.config)
+        # load_config already fails closed on a malformed value; this is the
+        # single accessor bot.py uses to decide commit+push vs stage-only.
+        auto_publish = auto_publish_enabled(config)
         clusters = load_clusters(args.clusters)
         pool_index = load_pool(args.pool)
         template = get_template(config.get("template") or "cyberpunk-neon")
@@ -1009,12 +785,11 @@ def main(argv=None, out_dir=None):
         print("ERROR: {}".format(message), file=sys.stderr)
         return 3
 
-    resolved = rank_stories(resolved, clusters, pool_index)
-    html = template(resolved, config, date_str)
-    story_count = len(resolved)
     # Publish root: --publish-root > CYBER_NEWS_PUBLISH_REPO env > config
     # publish_repo (fail-closed). Only resolved when the run can touch the
-    # Pages repo — an out_dir-isolated dry-run never uses it.
+    # Pages repo — an out_dir-isolated dry-run never uses it. Resolved
+    # BEFORE the render: the stamp-reuse lookup below reads the page this
+    # run would re-write from the same root (and dry-run stages into it).
     if args.publish or not out_dir:
         try:
             publish_root = resolve_publish_root(config, args.publish_root)
@@ -1023,14 +798,33 @@ def main(argv=None, out_dir=None):
             return 2
     else:
         publish_root = args.publish_root
+
+    resolved = rank_stories(resolved, clusters, pool_index)
+    # ONE generation instant and ONE sources-data snapshot per run, injected
+    # into the template so render -> write -> staged byte-compare (and any
+    # re-render) always see identical bytes. The stamp is content-aware
+    # (build_page): a re-run whose page is unchanged apart from the
+    # generated-at span keeps that page's stamp (byte-identical no-change);
+    # a page that actually differs stamps this run's fresh instant.
+    stage_root = Path(out_dir) if out_dir else Path(publish_root)
+    _run_at, html = build_page(
+        template, resolved, config, date_str, stage_root,
+        datetime.now(timezone.utc),
+        sources_data=collect_sources_data(pool_path=args.pool))
+    story_count = len(resolved)
     if args.publish:
         code, reasons = publish_to_github(html, date_str, publish_root,
-                                          story_count=story_count)
+                                          story_count=story_count,
+                                          auto_publish=auto_publish)
         if code != 0:
             print("Failed to publish report.", file=sys.stderr)
             return code
-        print("Published: {}".format(os.path.join(
-            publish_root, "securitynews", date_str + ".html")))
+        if auto_publish:
+            print("Published: {}".format(os.path.join(
+                publish_root, "securitynews", date_str + ".html")))
+        # stage-only: publish_to_github already printed the STAGED ONLY
+        # banner with the exact review/commit/push commands; the state
+        # update below happens for it too.
     else:
         # Dry-run: stage the report at the SAME path the publish flow uses
         # (out_dir wins for test isolation, else the resolved publish root),

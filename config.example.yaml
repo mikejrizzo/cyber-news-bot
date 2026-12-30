@@ -8,5 +8,13 @@ min_stories: 6
 # env var > this key. '~' expands to your home directory.
 publish_repo: "~/repos/<github-username>.github.io"
 
+# Automatic publishing on `bot.py --publish`: true (the default; also the
+# value when the key is absent) commits AND pushes to the Pages clone above,
+# so the agent needs git push access to it. Set false when the agent must not
+# push: --publish still renders, validates, stages everything and prints the
+# exact commands for a human to review (`git diff --cached`), commit and push.
+# Bare true/false only (any other value fails the run).
+auto_publish: true
+
 logging: true
 log_retention_days: 7

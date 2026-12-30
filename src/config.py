@@ -68,6 +68,22 @@ def parse_config(text):
     return config
 
 
+def auto_publish_enabled(config):
+    """Resolve the `auto_publish` flag from a parsed config dict. The key is
+    optional and defaults to True, so existing installs keep committing and
+    pushing; bot.py --publish stops after `git add` only when it is set to
+    bare false. Fail-closed like the other keys: the value must have parsed
+    to a real bool (the config subset turns bare true/false into bools);
+    anything else raises ConfigError rather than silently deciding how
+    --publish behaves."""
+    value = config.get("auto_publish", True)
+    if isinstance(value, bool):
+        return value
+    raise ConfigError(
+        "auto_publish must be bare true or false in config.yaml, got: "
+        "{!r}".format(value))
+
+
 def load_config(path=CONFIG_PATH):
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -80,6 +96,9 @@ def load_config(path=CONFIG_PATH):
     config = parse_config(text)
     if not isinstance(config.get("sources"), list):
         config["sources"] = []
+    # Fail closed on a malformed auto_publish at LOAD time: a garbage value
+    # must never silently choose between committing and stage-only.
+    auto_publish_enabled(config)
     return config
 
 

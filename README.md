@@ -23,9 +23,10 @@ flowchart TD
     P --> D["src/pool_dump.py<br/>ids + titles for the agent"]
     D --> C["data/clusters_YYYY-MM-DD.json<br/>agent-authored: headline, summary,<br/>source_ids, importance 0-10 + rationale"]
     C --> A["src/story_audit.py<br/>semantic alignment check (mandatory)"]
+    C --> COV["src/coverage_check.py<br/>pool ids in no cluster<br/>(mandatory before build)"]
     A --> B["src/bot.py<br/>resolve ids → real sources, rank,<br/>validate gates, render HTML"]
     B -->|"stage to disk<br/>(dry-run validates<br/>and deletes it)"| V["securitynews/&lt;date&gt;.html<br/>validated ON DISK:<br/>bytes, date, story count,<br/>markers, design shell"]
-    V -->|--publish| PUB["publish_to_github()<br/>archive sweep, index copy,<br/>manifest rebuild, dirt guard,<br/>commit+push (rollback on failure)"]
+    V -->|--publish| PUB["publish_to_github()<br/>archive sweep, index copy,<br/>manifest rebuild, dirt guard,<br/>commit+push (rollback on failure)<br/>staged only when auto_publish=false"]
     PUB --> W[("GitHub Pages repo<br/>securitynews/index.html = today<br/>archive/YYYY-MM-DD.html = history<br/>reports.json = widget manifest")]
 ```
 
@@ -56,6 +57,13 @@ non-empty `importance_rationale`) overrides when present. #1 gets a TOP INTEL ba
   needs **Contents: Read & write** on that repo). Until `publish_repo` points
   at a real clone (or `CYBER_NEWS_PUBLISH_REPO` / `--publish-root` override
   it), every run that touches the Pages repo fails closed with exit 2.
+- Automatic publishing requires **the agent itself** to be able to push to
+  that clone. If you don't want to grant it push access, set
+  `auto_publish: false` in `config.yaml`: `bot.py --publish` then renders,
+  validates, and `git add`s every touched path but stops before committing —
+  the staged result is printed with the exact commands to review
+  (`git -C <clone> diff --cached`), commit, and push by hand. Exit codes and
+  rollback behavior are unchanged.
 
 ## Usage
 
@@ -74,15 +82,48 @@ python3 src/pool_dump.py [--published-since YYYY-MM-DD]
 # 3. Write data/clusters_YYYY-MM-DD.json, then audit it (mandatory)
 python3 src/story_audit.py data/clusters_YYYY-MM-DD.json
 
+# 3b. Coverage check (mandatory before build/publish): every pool id must
+#     appear in some cluster or be a deliberate exclusion. A cluster file
+#     that predates a same-day append passes every other gate while the
+#     newest articles silently never publish — this prints the uncovered
+#     ids with source/date/title so you confirm they are your exclusions.
+python3 src/coverage_check.py data/clusters_YYYY-MM-DD.json
+
 # 4. Build. Dry-run (the default) stages the report at the publish root's
 #    securitynews/<date>.html, validates THAT FILE, prints
 #    `STAGED VALIDATION PASSED: <path>`, then deletes it — no temp report
 #    files are ever written. --publish validates first and only then commits
 #    and pushes; any failure rolls the publish root back to its prior state.
+#    With `auto_publish: false` in config.yaml, --publish instead stops after
+#    staging and prints the manual review/commit/push commands.
 python3 src/bot.py --clusters data/clusters_YYYY-MM-DD.json [--publish] [--date YYYY-MM-DD] \
                    [--pool data/articles_pool.json] [--config config.yaml] \
                    [--publish-root /path/to/your-pages-clone]
 ```
+
+### Same-day re-runs (auto-append, no flag)
+
+Re-running `src/gather.py` later the same local day does not throw away
+the day's pool. A run appends instead of replacing when all of: it is not
+`--force-full` / `--keep-state`, `data/.state.json` carries `pool_date`
+equal to today's local date, and `data/articles_pool.json` exists and
+parses. The window start is then clamped to local midnight and
+`seen_urls.json` already blocks everything gathered earlier, so exactly
+the day's *new* stories come in. Existing pool entries — and their ids —
+are kept byte-identical (cluster files written against the morning pool
+stay valid); new articles continue the id sequence (`a004`, `a005`, …)
+and are appended to the list. `gather_report.json` gains `mode`
+(`"fresh"` | `"same-day-append"`) and `new_articles`, and stdout's POOL
+line ends with `(N new this run)` in same-day mode. Every successful run
+records `pool_date`; a new day (or a missing/other `pool_date`) starts a
+fresh pool with ids restarting at `a001`. `--keep-state` skips the merge
+(it writes a standalone delta pool) and writes no state/seen.
+`--force-full` mid-day still rebuilds the pool from scratch, clears
+`seen_urls.json` and reassigns ids — that invalidates any cluster file
+written against the old pool. After each append, the inverse hazard is a
+cluster file that predates it: run `src/coverage_check.py` (see Usage)
+before building — stale ids stay valid, so every other gate passes while
+the newest articles simply never publish.
 
 ### Staged validation (what `bot.py` checks on the file itself)
 
@@ -93,7 +134,8 @@ exactly one card per resolved story, has the `BRIEFING-WIDGET` markers once,
 and passes the design guard (`shell_identical()` — the importable form of
 `src/shell_check.py`). Only then does the archive sweep, the byte-identical
 `securitynews/index.html`, the `reports.json` rebuild, the commit and the push
-happen. A pre-commit dirt guard refuses to sweep unrelated files into the
+happen — or, with `auto_publish: false`, the run stops after staging (see
+Prerequisites). A pre-commit dirt guard refuses to sweep unrelated files into the
 commit; a failed run restores exactly the paths it touched (no
 `git reset --hard` / `git clean`), so the Pages repo is never left half-published.
 
@@ -101,7 +143,7 @@ commit; a failed run restores exactly the paths it touched (no
 
 | Code | Meaning |
 |------|---------|
-| 0 | success (or "no changes to publish" — idempotent republish) |
+| 0 | success (or "no changes to publish" — idempotent republish; or the `auto_publish: false` stage-only stop) |
 | 1 | publish/git failure, or unexpected dirt in the publish paths (a commit whose push failed is kept — re-run to retry the push) |
 | 2 | validation error: unknown pool id, homepage/section URL, bad `--date`, importance out of range or missing rationale, publish root unset/placeholder/not found |
 | 3 | story count below `min_stories` |
@@ -161,10 +203,10 @@ Scope the profile like the reference deployment: `enabled_toolsets: [terminal, f
 | File | Role |
 |------|------|
 | `config.example.yaml` | Committed template. Copy to `config.yaml` on first run (`cp config.example.yaml config.yaml`). |
-| `config.yaml` | **Local-only (gitignored, never committed).** `schedule`, `template` (`cyberpunk-neon`), `min_stories` (default 6), `publish_repo` (local GitHub Pages clone path; `~` expands; overridden by `CYBER_NEWS_PUBLISH_REPO`, then `--publish-root`), `logging` (true/false), `log_retention_days` (default 7). **Sources do NOT live here.** |
+| `config.yaml` | **Local-only (gitignored, never committed).** `schedule`, `template` (`cyberpunk-neon`), `min_stories` (default 6), `publish_repo` (local GitHub Pages clone path; `~` expands; overridden by `CYBER_NEWS_PUBLISH_REPO`, then `--publish-root`), `auto_publish` (default true; false ⇒ `--publish` stages validated content and stops — human commits and pushes), `logging` (true/false), `log_retention_days` (default 7). **Sources do NOT live here.** |
 | `sources.yaml` | The single source list: `name`/`url`/`feed` per outlet, each feed live-verified; `feed: null` = known-no-feed, skipped gracefully. `gather.py` is its only consumer. |
 | `data/clusters_YYYY-MM-DD.json` | Agent-authored day file: `headline`, grounded 1–3 sentence `summary`, `source_ids` (pool ids only), `importance`, `importance_rationale`. |
-| `data/` | Runtime artifacts (gitignored): article pool, feed-health report, dedup state, gather window (`.state.json`), day clusters. |
+| `data/` | Runtime artifacts (gitignored): article pool, feed-health report, dedup state, gather window + `pool_date` (`.state.json`, drives same-day auto-append), day clusters. |
 | `logs/` | Runtime logs (gitignored): one append-only file per local day, `logs/YYYY-MM-DD.log`. |
 
 ## Logging
@@ -174,11 +216,11 @@ running the pipeline twice the same day appends to the same file. Lines are
 `<utc-ts> LEVEL gather <message>`:
 
 ```
-… INFO gather START window_start=… hours=72.0 force_full=True sources=31 sources_yaml=… log_file=… retention_days=7 logging=True
+… INFO gather START window_start=… hours=72.0 force_full=True mode=fresh sources=31 sources_yaml=… log_file=… retention_days=7 logging=True
 … INFO gather source=Security Affairs status=ok feed=https://… fetched=10 elapsed_ms=50612 phase=fetch
 … ERROR gather source=Example status=error feed=https://… GET https://… User-Agent: … elapsed_ms=812 | HTTPError: 403 Forbidden | body: <html>…(+1204 bytes)
 … INFO gather source=Security Affairs status=ok feed=https://… fetched=10 in_window=4 kept=3 elapsed_ms=50612 phase=collect
-… INFO gather END pool=212 ok=26 err=1 skip=4 elapsed_s=184.2 pool_file=… report_file=…
+… INFO gather END pool=212 ok=26 err=1 skip=4 new=31 elapsed_s=184.2 pool_file=… report_file=…
 ```
 
 `phase=fetch` is written the moment a source finishes (so a slow or hung feed
@@ -210,17 +252,26 @@ the run feels.
 
 The page shell outside the story feed is frozen to an approved design.
 `tests/golden/final_verified_report.html` is the baseline: `python3 src/shell_check.py <report.html>`
-hashes everything outside the feed region (stripping the BRIEFING-WIDGET block and
-navbar button line, normalizing dates) and must print `SHELL IDENTICAL`. All
+hashes everything outside the feed region — stripping the BRIEFING-WIDGET block (the
+Past Reports calendar, the SOURCES LIST panel, and the build-time sources JSON it
+embeds) plus both navbar button lines, `id="past-reports-btn"` and
+`id="sources-list-btn"`, and normalizing dates and the header `generated-at` timestamp
+span — and must print `SHELL IDENTICAL`. All
 additive UI lives between `<!--BRIEFING-WIDGET-->` markers so the guard stays exact.
-`bot.py` calls the same logic (`shell_check.shell_identical()`, `src/shell_check.py:39`) on the staged file, so the
+`bot.py` calls the same logic (`shell_check.shell_identical()`, `src/shell_check.py`) on the staged file, so the
 gate runs automatically on every build — the CLI stays available for manual checks
-and always exits 0 (the printed line is the gate).
+and always exits 0 (the printed line is the gate). For an intentionally approved
+chrome change: extend the stripping/normalization first, then regenerate the
+baseline once from a deterministic build — `python3 tests/golden/regenerate_baseline.py`
+run once from the repo root after all build_html changes have landed (`build_html`
+lives in `src/page_shell.py`) (then update
+`BASELINE_SHELL_HASH` in `tests/test_phase_b.py` to the printed `baseline:` hash and
+re-confirm `SHELL IDENTICAL`); never hand-edit it.
 
 ## Development & testing
 
 ```bash
-python3 -m unittest discover -s tests   # 110 tests: parsing, validation, ranking, widget, staged publish flow + rollback, publish-root resolution, logging
+python3 -m unittest discover -s tests   # stdlib unittest: parsing, validation, ranking, coverage check, same-day gather append, auto_publish stage-only, report widgets + rebrand + golden regen, staged publish flow + rollback, publish-root resolution, logging
 ```
 
 Publish tests run against throwaway `/tmp` sandboxes with a local bare git origin

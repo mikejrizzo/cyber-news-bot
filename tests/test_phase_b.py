@@ -18,7 +18,7 @@ import bot
 from test_bot_validate import make_clusters, make_pool, stage_spy, write_json
 
 REPO_ROOT = _HERE.parent
-BASELINE_SHELL_HASH = "58e1f1404ef1e66f2e3024430a59bac6"
+BASELINE_SHELL_HASH = "3bf4e8b6cd39c2795459f01e6e8e21fd"
 DATE = "2026-12-28"
 
 

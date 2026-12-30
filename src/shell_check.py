@@ -2,9 +2,15 @@
 byte-identical to the approved baseline tests/golden/final_verified_report.html.
 
 PHASE B additions (stripped before hashing, so the design shell is preserved):
-- the calendar widget block, from the exact marker <!--BRIEFING-WIDGET-->
-  through <!--/BRIEFING-WIDGET--> (CSS + overlay markup + JS, near </body>)
-- the single navbar button line containing id="past-reports-btn"
+- the widget block, from the exact marker <!--BRIEFING-WIDGET--> through
+  <!--/BRIEFING-WIDGET--> (calendar + SOURCES LIST: CSS + overlay markup +
+  JS + the build-time sources JSON, near </body>)
+- the navbar button lines containing id="past-reports-btn" or
+  id="sources-list-btn"
+
+PHASE C normalization (content that legitimately varies per build):
+- the header's <span id="generated-at" ...>…</span> element (attribute and
+  text): the build instant, shown to each viewer in their own timezone.
 
 CLI (always exits 0; the printed line is the gate, not the exit code):
     python3 src/shell_check.py <report.html>
@@ -22,13 +28,16 @@ import hashlib, re, sys
 
 DEFAULT_BASELINE = "tests/golden/final_verified_report.html"
 WIDGET_BLOCK_RE = re.compile(r"\n[ \t]*<!--BRIEFING-WIDGET-->.*?<!--/BRIEFING-WIDGET-->", re.DOTALL)
+NAVBAR_BUTTON_MARKERS = ('id="past-reports-btn"', 'id="sources-list-btn"')
+GENERATED_AT_RE = re.compile(r'<span id="generated-at"[^>]*>.*?</span>', re.DOTALL)
 
 def shell(path):
     with open(path, encoding="utf-8") as f:
         s = f.read()
     s = WIDGET_BLOCK_RE.sub("", s)
+    s = GENERATED_AT_RE.sub("GENERATED_AT", s)
     s = "\n".join(line for line in s.splitlines()
-                  if 'id="past-reports-btn"' not in line)
+                  if not any(marker in line for marker in NAVBAR_BUTTON_MARKERS))
     m = re.search(r'<div class="intel-feed"', s)
     n = s.find("<footer", m.end()) if m else -1
     if not m or n == -1:

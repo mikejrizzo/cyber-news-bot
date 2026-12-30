@@ -97,6 +97,27 @@ class PublishFlowBase(unittest.TestCase):
             code = bot.main(argv)
         return code, err.getvalue()
 
+    def set_config(self, extra):
+        """Rewrite the sandbox config.yaml with `extra` YAML appended."""
+        self.config_path.write_text(
+            'template: "cyberpunk-neon"\nmin_stories: 6\n' + extra,
+            encoding="utf-8")
+
+    def run_bot_publish(self, clusters, date):
+        """--publish run that also captures stdout (for banner asserts)."""
+        clusters_path = write_json(self.tmp, "clusters.json", clusters)
+        argv = ["--clusters", clusters_path, "--pool", str(self.pool_path),
+                "--config", str(self.config_path), "--publish",
+                "--publish-root", str(self.clone), "--date", date]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bot.main(argv)
+        return code, err.getvalue(), out.getvalue()
+
+    def staged_paths(self):
+        return sorted(git(self.clone, "diff", "--cached",
+                          "--name-only").splitlines())
+
 
 class TestPublishFlow(PublishFlowBase):
     def test_publish_moves_old_report_to_archive(self):
@@ -384,6 +405,171 @@ class TestPublishRootResolution(PublishFlowBase):
                              "--untracked-files=all"), "")
         self.assertEqual(sorted(os.listdir(self.clone / "securitynews")),
                          [SEED_DATE + ".html"])
+
+
+class TestAutoPublishStageOnly(PublishFlowBase):
+    """`auto_publish: false` (config.yaml) => --publish does EVERYTHING up to
+    and including the precise `git add`, then stops: exit 0, banner with the
+    human commit/push commands, validated files stay on disk AND staged.
+    Failures roll back exactly as in auto mode. `auto_publish: true` (or the
+    key absent, covered by the classes above) commits + pushes as always."""
+
+    def head_sha(self):
+        return git(self.clone, "rev-parse", "HEAD")
+
+    def origin_sha(self):
+        return git(self.clone, "ls-remote", "origin", "main").split()[0]
+
+    def porcelain(self):
+        return git(self.clone, "status", "--porcelain", "--untracked-files=all")
+
+    def test_stage_only_stages_everything_and_commits_nothing(self):
+        self.set_config("auto_publish: false\n")
+        head_before = self.head_sha()
+        code, err, out = self.run_bot_publish(self._clusters(), NEW_DATE)
+        self.assertEqual(code, 0, err)
+        # NOT dry-run: the validated dated file stays on disk, byte-identical
+        # to its index copy, plus the sweep already moved the old report.
+        dated = self.clone / "securitynews" / (NEW_DATE + ".html")
+        self.assertTrue(dated.exists())
+        self.assertIn("Operational Report // {}".format(NEW_DATE),
+                      dated.read_text(encoding="utf-8"))
+        self.assertEqual((self.clone / "securitynews" / "index.html").read_bytes(),
+                         dated.read_bytes())
+        self.assertEqual(sorted(os.listdir(self.clone / "archive")),
+                         [SEED_DATE + ".html"])
+        # exactly the touched paths staged: dated file, both indexes, the
+        # manifest, and the archive rename (name-only lists its destination)
+        self.assertEqual(self.staged_paths(), sorted([
+            "archive/{}.html".format(SEED_DATE),
+            "index.html",
+            "reports.json",
+            "securitynews/{}.html".format(NEW_DATE),
+            "securitynews/index.html",
+        ]))
+        # the sweep is staged as a real rename, not delete+add
+        self.assertIn("R100\tsecuritynews/{}.html\tarchive/{}.html".format(
+            SEED_DATE, SEED_DATE),
+            git(self.clone, "diff", "--cached", "--name-status"))
+        # nothing committed, nothing pushed
+        self.assertEqual(self.head_sha(), head_before)
+        self.assertEqual(self.origin_sha(), head_before)
+        self.assertNotIn("Published:", out)
+        # banner carries the exact human workflow
+        self.assertIn("STAGED ONLY (auto_publish: false): 6 paths staged in "
+                      "{}.".format(self.clone), out)
+        self.assertIn("Review with `git -C {} diff --cached`".format(self.clone), out)
+        self.assertIn("commit -m 'Publish security news report {}'".format(
+            NEW_DATE), out)
+        self.assertIn("`git -C {} push`".format(self.clone), out)
+        # a successful stage-only run still records the day's story count
+        st = json.loads((self.tmp / ".state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["last_run_stories"], 6)
+
+    def test_stage_only_second_run_same_date_is_idempotent(self):
+        self.set_config("auto_publish: false\n")
+        clusters = self._clusters()
+        code, err, out = self.run_bot_publish(clusters, NEW_DATE)
+        self.assertEqual(code, 0, err)
+        staged1, head = self.staged_paths(), self.head_sha()
+        code, err, out = self.run_bot_publish(clusters, NEW_DATE)
+        self.assertEqual(code, 0, err)
+        # re-run re-writes + re-stages: same staged tree, still uncommitted
+        self.assertIn("STAGED ONLY (auto_publish: false)", out)
+        self.assertEqual(self.staged_paths(), staged1)
+        self.assertEqual(self.head_sha(), head)
+        self.assertEqual(self.origin_sha(), head)
+        # the tree itself stays sane: one dated report, old day archived once
+        sec = self.clone / "securitynews"
+        dated = [p.name for p in sec.iterdir()
+                 if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.html", p.name)]
+        self.assertEqual(dated, [NEW_DATE + ".html"])
+        self.assertEqual(sorted(os.listdir(self.clone / "archive")),
+                         [SEED_DATE + ".html"])
+        manifest = json.loads((self.clone / "reports.json").read_text(encoding="utf-8"))
+        self.assertEqual([e["url"] for e in manifest["reports"]],
+                         ["/securitynews/{}.html".format(NEW_DATE),
+                          "/archive/{}.html".format(SEED_DATE)])
+
+    def test_stage_only_after_human_commit_is_a_no_change_run(self):
+        self.set_config("auto_publish: false\n")
+        clusters = self._clusters()
+        code, err, out = self.run_bot_publish(clusters, NEW_DATE)
+        self.assertEqual(code, 0, err)
+        # the human follows the banner: commit + push exactly what was staged
+        git(self.clone, "commit", "-m",
+            "Publish security news report {}".format(NEW_DATE))
+        git(self.clone, "push", "origin", "main")
+        # an agent re-run with an identical render hits the normal
+        # idempotent no-change path, not the stage-only branch
+        code, err, out = self.run_bot_publish(clusters, NEW_DATE)
+        self.assertEqual(code, 0, err)
+        self.assertIn("No changes to publish", out)
+        self.assertNotIn("STAGED ONLY", out)
+        self.assertEqual(self.staged_paths(), [])
+        self.assertEqual(self.porcelain(), "")
+        self.assertEqual(self.head_sha(), self.origin_sha())
+
+    def test_stage_only_validation_failure_exits_4_and_leaves_nothing(self):
+        self.set_config("auto_publish: false\n")
+        real = bot.validate_staged_file
+        bot.validate_staged_file = lambda *args, **kwargs: ["injected: design drift"]
+        self.addCleanup(setattr, bot, "validate_staged_file", real)
+        head = self.head_sha()
+        code, err, out = self.run_bot_publish(self._clusters(), NEW_DATE)
+        self.assertEqual(code, 4, err)
+        self.assertIn("injected: design drift", err)
+        self.assertNotIn("STAGED ONLY", out)
+        # rollback as in auto mode: nothing written, nothing staged
+        self.assertEqual(self.porcelain(), "")
+        self.assertEqual(self.staged_paths(), [])
+        self.assertFalse((self.clone / "securitynews" / (NEW_DATE + ".html")).exists())
+        self.assertEqual(sorted(os.listdir(self.clone / "securitynews")),
+                         [SEED_DATE + ".html"])
+        self.assertEqual(self.head_sha(), head)
+
+    def test_stage_only_bad_pool_id_exits_2_before_touching_anything(self):
+        self.set_config("auto_publish: false\n")
+        head = self.head_sha()
+        clusters = make_clusters([["a001"], ["a002"], ["a003"], ["a004"],
+                                  ["a005"], ["a999"]])
+        code, err, out = self.run_bot_publish(clusters, NEW_DATE)
+        self.assertEqual(code, 2, err)
+        self.assertIn("a999", err)
+        self.assertNotIn("STAGED ONLY", out)
+        self.assertEqual(self.porcelain(), "")
+        self.assertEqual(self.staged_paths(), [])
+        self.assertEqual(self.head_sha(), head)
+        self.assertEqual(sorted(os.listdir(self.clone / "securitynews")),
+                         [SEED_DATE + ".html"])
+
+    def test_stage_only_unrelated_dirt_fails_closed(self):
+        self.set_config("auto_publish: false\n")
+        stray = self.clone / "securitynews" / "surprise.html"
+        stray.write_text("<html>not ours</html>", encoding="utf-8")
+        self.addCleanup(stray.unlink)
+        head = self.head_sha()
+        code, err, out = self.run_bot_publish(self._clusters(), NEW_DATE)
+        self.assertEqual(code, 1, err)
+        self.assertIn("securitynews/surprise.html", err)
+        self.assertNotIn("STAGED ONLY", out)
+        self.assertEqual(self.head_sha(), head)
+        self.assertEqual(self.staged_paths(), [])
+        # rolled back; only the user's stray file remains
+        self.assertEqual([line for line in self.porcelain().splitlines()
+                          if "surprise" not in line], [])
+
+    def test_auto_publish_true_explicit_commits_and_pushes(self):
+        self.set_config("auto_publish: true\n")
+        code, err, out = self.run_bot_publish(self._clusters(), NEW_DATE)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("STAGED ONLY", out)
+        self.assertIn("Published:", out)
+        self.assertEqual(git(self.clone, "log", "--format=%s", "-1"),
+                         "Publish security news report {}".format(NEW_DATE))
+        self.assertEqual(self.head_sha(), self.origin_sha())
+        self.assertEqual(self.staged_paths(), [])
+        self.assertEqual(self.porcelain(), "")
 
 
 if __name__ == "__main__":
