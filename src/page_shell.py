@@ -99,7 +99,7 @@ OVERLAY_CSS = """
         /* shared briefing overlay chrome (panel z-index 1100) */
         #briefing-widget-overlay, #sources-widget-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: center; justify-content: center; }
         #briefing-widget-overlay.open, #sources-widget-overlay.open { display: flex; }
-        #briefing-widget-panel, #sources-widget-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); font-family: 'Rajdhani', sans-serif; color: #ccc; }
+        #briefing-widget-panel, #sources-widget-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); max-height: calc(100vh - 24px); overflow-y: auto; font-family: 'Rajdhani', sans-serif; color: #ccc; }
         .bw-titlebar, .sw-titlebar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
         .bw-titlebar span, .sw-titlebar span { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }
         #bw-close, #sources-close { background: transparent; border: 1px solid #FF5E00; color: #FF5E00; cursor: pointer; padding: 2px 9px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; transition: 0.3s; }
@@ -406,7 +406,7 @@ def build_html(news_json, config, date_str=None, generated_at=None,
     def gen_link(s):
         return (f'<li style="margin-bottom: 8px; display: flex; align-items: baseline; gap: 8px;">'
                 f'<span style="color: #00B2FF; font-size: 0.7rem; font-family: \'Orbitron\', sans-serif; white-space: nowrap; text-transform: uppercase;">[{s["name"]}]</span>'
-                f'<a href="{s["url"]}" target="_blank" rel="noopener noreferrer" style="color: #FF5E00; text-decoration: none; font-size: 0.9rem; font-family: \'Rajdhani\', sans-serif;">{s["title"]}</a>'
+                f'<a href="{s["url"]}" target="_blank" rel="noopener noreferrer" style="color: #FF5E00; text-decoration: none; font-size: 0.9rem; font-family: \'Rajdhani\', sans-serif; min-width: 0; overflow-wrap: anywhere;">{s["title"]}</a>'
                 f'</li>')
 
     content_html = ""
@@ -451,8 +451,8 @@ def build_html(news_json, config, date_str=None, generated_at=None,
 
         content_html += f'''
         {accent_open}<div style="background: rgba(26,26,26,0.8); border: 1px solid #333; border-left: 4px solid #FF5E00; padding: 20px; margin-bottom: 20px; transition: border-color 0.3s;" onmouseover="this.style.borderColor='#00B2FF'" onmouseout="this.style.borderColor='#333'">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px;">
-                <h3 style="color: #FF5E00; text-transform: uppercase; font-family: \'Orbitron\', sans-serif; font-size: 1.4rem; margin: 0; max-width: 85%;">{item['headline']}</h3>
+            <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                <h3 style="color: #FF5E00; text-transform: uppercase; font-family: \'Orbitron\', sans-serif; font-size: clamp(1.05rem, 4vw, 1.4rem); margin: 0; flex: 1 1 160px; min-width: 0;">{item['headline']}</h3>
                 {top_badge}<span style="font-family: \'Orbitron\', sans-serif; font-size: 0.7rem; color: #00B2FF; background: rgba(0,178,255,0.1); padding: 2px 8px; border: 1px solid #00B2FF;">{len(sources)} SRC</span>
             </div>
             <p style="color: #ccc; font-family: \'Rajdhani\', sans-serif; font-size: 1.1rem; line-height: 1.5; margin-bottom: 15px;">{item['summary']}</p>
@@ -483,11 +483,14 @@ def build_html(news_json, config, date_str=None, generated_at=None,
         body {{ background-color: #050505 !important; color: #ccc !important; font-family: 'Rajdhani', sans-serif !important; margin: 0; padding: 0; }}
         .grid-bg, .gradient-overlay, .scanlines {{ position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; }}
         #navbar {{ position: fixed !important; top: 0; left: 0; width: 100%; z-index: 1000 !important; background: rgba(0,0,0,0.9) !important; backdrop-filter: blur(10px); border-bottom: 1px solid #00B2FF !important; padding: 10px 0 !important; }}
-        .nav-container {{ max-width: 1100px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; padding: 0 20px; }}
-        .logo-text {{ font-family: 'Orbitron', sans-serif !important; font-weight: 900 !important; color: #00B2FF !important; letter-spacing: 2px !important; }}
+        .nav-container {{ max-width: 1100px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; padding: 0 20px; flex-wrap: wrap; row-gap: 8px; }}
+        .logo-text {{ font-family: 'Orbitron', sans-serif !important; font-weight: 900 !important; color: #00B2FF !important; letter-spacing: clamp(0.5px, 0.18vw, 2px) !important; font-size: clamp(0.55rem, 2.2vw, 24px) !important; white-space: nowrap; }}
+        .nav-buttons button {{ white-space: nowrap; }}
         .main-container {{ max-width: 1100px; margin: 100px auto 40px auto; padding: 0 20px; position: relative; z-index: 10; }}
+        /* Mobile: the fixed navbar can never fully cover the header — content starts below its worst-case wrapped height. */
+        @media (max-width: 768px) {{ .main-container {{ margin-top: 120px; }} }}
         .page-header {{ border-left: 4px solid #FF5E00; padding-left: 20px; margin-bottom: 40px; }}
-        .page-header h1 {{ font-family: 'Orbitron', sans-serif; font-size: 2rem; color: #fff; margin: 0; text-transform: uppercase; letter-spacing: 3px; }}
+        .page-header h1 {{ font-family: 'Orbitron', sans-serif; font-size: clamp(1.15rem, 4.6vw, 2rem); color: #fff; margin: 0; text-transform: uppercase; letter-spacing: clamp(1px, 0.33vw, 3px); }}
         .page-header p {{ font-family: 'Orbitron', sans-serif; font-size: 0.9rem; color: #00B2FF; margin: 5px 0 0 0; text-transform: uppercase; }}
         footer {{ text-align: center; padding: 40px 0; font-family: 'Orbitron', sans-serif; font-size: 0.7rem; color: #666; border-top: 1px solid #222; margin-top: 60px; }}
     </style>

@@ -148,6 +148,8 @@ class TestBuildHtmlStructure(unittest.TestCase):
         html = bot.TEMPLATES["cyberpunk-neon"](resolved, {"sources": []})
         for marker in ("z-index: 1000 !important",  # fixed navbar
                        "margin: 100px auto 40px auto",  # .main-container top margin
+                       "@media (max-width: 768px)",  # mobile top-margin bump
+                       "clamp(0.55rem, 2.2vw, 24px)",  # fluid navbar brand
                        "DAILY CYBER SECURITY NEWS ROUNDUP",
                        "Generated automatically by Daily Cyber Security News Roundup",
                        "fonts.googleapis.com/css2?family=Orbitron"):
