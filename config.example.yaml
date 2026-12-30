@@ -1,0 +1,12 @@
+schedule: "0 9 * * *"
+template: "cyberpunk-neon"
+min_stories: 6
+
+# Local path of your GitHub Pages clone (where reports are published).
+# bot.py fails closed (exit 2) until this points at a real clone — edit the
+# placeholder below. Precedence: --publish-root flag > CYBER_NEWS_PUBLISH_REPO
+# env var > this key. '~' expands to your home directory.
+publish_repo: "~/repos/<github-username>.github.io"
+
+logging: true
+log_retention_days: 7

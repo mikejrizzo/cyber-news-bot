@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""gather.py — feed aggregator (Deliverable 2). Stdlib only.
+
+Fetches every non-null feed in sources.yaml (ThreadPoolExecutor, 6 workers,
+25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON special case,
+filters by the lookback window, dedupes normalized URLs, and writes
+data/articles_pool.json and data/gather_report.json, then updates
+data/seen_urls.json and records last_successful_run in data/.state.json
+(unless --keep-state, which reads state for dedupe/windowing but writes
+neither). Per-source errors are
+reported, never fatal (exit 0).
+"""
+import argparse
+import concurrent.futures
+import email.utils
+import html as html_mod
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import state
+import logutil
+from config import parse_config
+
+REPO_DIR = Path(__file__).resolve().parent.parent  # repo root (this file lives in src/)
+DEFAULT_CONFIG = REPO_DIR / "sources.yaml"
+DEFAULT_APP_CONFIG = REPO_DIR / "config.yaml"
+DATA_DIR = REPO_DIR / "data"
+STATE_PATH = DATA_DIR / ".state.json"
+SEEN_PATH = DATA_DIR / "seen_urls.json"
+DEFAULT_LOGS_DIR = logutil.LOG_DIR
+
+USER_AGENT = "Mozilla/5.0 (compatible; cyber-news-bot/1.0)"
+TIMEOUT = 25
+MAX_WORKERS = 6
+DEFAULT_LOOKBACK_HOURS = 72
+MAX_SEEN = 5000
+SUMMARY_LIMIT = 300
+KEV_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
+KEV_FEED_MARKER = "known_exploited_vulnerabilities.json"
+
+
+# ---------------------------------------------------------------- yaml parser
+def _yaml_scalar(value):
+    if value == "" or value == "null":
+        return None
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def parse_sources_yaml(text):
+    """Parse the flat sources.yaml subset: `sources:` -> category keys ->
+    list items of `key: value` pairs (quoted strings, bare strings, null).
+    Returns {"sources": {category: [ {name, url, feed}, ... ]}}.
+    """
+    result = {"sources": {}}
+    in_sources = False
+    category = None
+    item = None
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_sources = stripped.split(":", 1)[0].strip() == "sources"
+            category = None
+            item = None
+            continue
+        if not in_sources:
+            continue
+        if indent <= 2:
+            category = stripped.split(":", 1)[0].strip()
+            result["sources"].setdefault(category, [])
+            item = None
+            continue
+        if stripped.startswith("- "):
+            item = {}
+            result["sources"][category].append(item)
+            stripped = stripped[2:].strip()
+        if item is not None and ":" in stripped:
+            key, _, value = stripped.partition(":")
+            item[key.strip()] = _yaml_scalar(value.strip())
+    return result
+
+
+# ------------------------------------------------------------------- helpers
+def iso_utc(dt):
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def parse_date(value):
+    """RFC-822 or ISO-8601 (trailing Z or offset) -> tz-aware UTC datetime."""
+    if not value:
+        return None
+    value = value.strip()
+    dt = None
+    if "T" in value or re.match(r"^\d{4}-", value):
+        candidate = value
+        if candidate.endswith(("Z", "z")):
+            candidate = candidate[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(candidate)
+        except ValueError:
+            dt = None
+    if dt is None:
+        try:
+            dt = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def clean_text(value, limit=SUMMARY_LIMIT):
+    """Strip HTML tags, unescape entities, collapse whitespace, cap length."""
+    if value is None:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", str(value))
+    text = html_mod.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit].rstrip()
+
+
+def _local(tag):
+    return tag.split("}")[-1]
+
+
+def _child_text(node, names):
+    for child in node:
+        if _local(child.tag) in names:
+            return (child.text or "").strip()
+    return ""
+
+
+def _article(title, url, published, summary):
+    return {
+        "title": re.sub(r"\s+", " ", title or "").strip(),
+        "url": (url or "").strip(),
+        "published": iso_utc(published) if published else None,
+        "summary": clean_text(summary),
+    }
+
+
+# ------------------------------------------------------------------ feed parse
+def _rss_items(root):
+    articles = []
+    for item in root.iter():
+        if _local(item.tag) != "item":
+            continue
+        title = _child_text(item, {"title"})
+        link = _child_text(item, {"link"})
+        if not title or not link:
+            continue
+        published = parse_date(_child_text(item, {"pubDate", "dc:date", "date"}))
+        description = _child_text(item, {"description", "summary"})
+        articles.append(_article(title, link, published, description))
+    return articles
+
+
+def _atom_entries(root):
+    articles = []
+    for entry in root.iter():
+        if _local(entry.tag) != "entry":
+            continue
+        title = _child_text(entry, {"title"})
+        links = [c for c in entry if _local(c.tag) == "link"]
+        alternate = [c for c in links if c.get("rel", "alternate") == "alternate"]
+        chosen = alternate or links
+        link = chosen[0].get("href", "") if chosen else ""
+        if not title or not link:
+            continue
+        published = parse_date(_child_text(entry, {"published", "updated"}))
+        summary = _child_text(entry, {"summary"}) or _child_text(entry, {"content"})
+        articles.append(_article(title, link, published, summary))
+    return articles
+
+
+def parse_feed(xml_text, now_dt=None):
+    """Parse RSS 2.0 or Atom XML -> raw article dicts (published filled in
+    with gather time when the entry has no date)."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    root = ET.fromstring(xml_text)
+    if _local(root.tag) == "rss":
+        articles = _rss_items(root)
+    elif _local(root.tag) == "feed":
+        articles = _atom_entries(root)
+    else:
+        raise ValueError("unrecognized feed root: {!r}".format(root.tag))
+    for article in articles:
+        if article["published"] is None:
+            article["published"] = iso_utc(now_dt)
+    return articles
+
+
+def parse_kev_json(payload, now_dt, start_dt):
+    """CISA KEV special case: one article per vuln added inside [start, now]."""
+    articles = []
+    for vuln in payload.get("vulnerabilities", []):
+        added = parse_date(vuln.get("dateAdded") or "")
+        if added is None or not (start_dt <= added <= now_dt):
+            continue
+        cve = vuln.get("cveID", "")
+        title = "CISA KEV: {} — {} {}".format(
+            cve, vuln.get("vendorProject", ""), vuln.get("product", ""))
+        articles.append({
+            "title": re.sub(r"\s+", " ", title).strip(),
+            "url": KEV_URL,
+            "published": iso_utc(added),
+            "summary": "{} (added {})".format(vuln.get("name", ""), vuln.get("dateAdded", "")),
+            "_kev": cve,
+        })
+    return articles
+
+
+# ------------------------------------------------------------- fetch + filter
+def fetch_feed(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return resp.read()
+
+
+def fetch_source(name, feed_url, now_dt, start_dt):
+    """Fetch + parse one source. Returns (status, count, articles, error)."""
+    if not feed_url:
+        return "skipped", 0, [], None
+    try:
+        raw = fetch_feed(feed_url)
+    except Exception as exc:
+        return "error", 0, [], _fetch_error(exc)
+    try:
+        text = raw.decode("utf-8", "replace")
+        if KEV_FEED_MARKER in feed_url:
+            articles = parse_kev_json(json.loads(text), now_dt, start_dt)
+        else:
+            articles = parse_feed(text, now_dt)
+    except Exception as exc:
+        snippet = _body_snippet(text)
+        return "error", 0, [], "parse {}: {} | body: {}".format(
+            type(exc).__name__, exc, snippet)
+    return "ok", len(articles), articles, None
+
+
+def _body_snippet(body_bytes, limit=400):
+    """First `limit` chars of a response body, whitespace collapsed, with an
+    explicit …(+N bytes) truncation marker. '' when no body is available."""
+    if body_bytes is None:
+        return ""
+    text = re.sub(r"\s+", " ", body_bytes.decode("utf-8", "replace")).strip()
+    if len(text) <= limit:
+        return text
+    return "{}…(+{} bytes)".format(text[:limit], len(text) - limit)
+
+
+def _fetch_error(exc):
+    """Enriched error string for a failed fetch: exception type, HTTPError
+    status+reason / URLError reason (plain message otherwise), plus a body
+    snippet when one is readable (body=<unavailable> when it is not)."""
+    extra = ""
+    body = None
+    if isinstance(exc, urllib.error.HTTPError):
+        extra = " {} {}".format(exc.code, exc.reason)
+        try:
+            body = exc.read()
+        except Exception:
+            body = None
+    elif isinstance(exc, urllib.error.URLError):
+        extra = " {}".format(exc.reason)
+    if not extra:
+        extra = " {}".format(exc)
+    snippet = _body_snippet(body)
+    body_part = "body: {}".format(snippet) if snippet else "body=<unavailable>"
+    return "{}:{} | {}".format(type(exc).__name__, extra, body_part)
+
+
+def _timed_fetch(name, feed_url, now_dt, start_dt):
+    """fetch_source wrapper adding elapsed_ms: (status, count, articles,
+    error, elapsed_ms). Keeps fetch_source's pinned 4-tuple untouched."""
+    started = time.monotonic()
+    status, count, articles, error = fetch_source(name, feed_url, now_dt, start_dt)
+    return status, count, articles, error, int((time.monotonic() - started) * 1000)
+
+
+def load_app_config(path):
+    """Read the app config (config.yaml). A missing/unreadable file returns {}
+    so callers can apply defaults; parsing itself never raises (mini-parser)."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return parse_config(text)
+
+
+def normalize_url(url):
+    """Lowercase scheme+host, drop utm_*/fbclid/ref params, strip trailing /."""
+    p = urllib.parse.urlsplit(url.strip())
+    host = (p.hostname or "").lower()
+    netloc = host + (":{}".format(p.port) if p.port else "")
+    path = p.path or ""
+    if len(path) > 1:
+        path = path.rstrip("/") or "/"
+    kept = []
+    for k, v in urllib.parse.parse_qsl(p.query):
+        kl = k.lower()
+        if kl.startswith("utm_") or kl in ("fbclid", "ref"):
+            continue
+        kept.append((k, v))
+    query = urllib.parse.urlencode(kept)
+    out = "{}://{}{}".format(p.scheme.lower(), netloc, path)
+    return out + ("?" + query if query else "")
+
+
+def dedupe_key(article):
+    key = normalize_url(article["url"])
+    if article.get("_kev"):
+        # KEV articles all share the catalog URL; key by CVE so one article
+        # survives per addition (spec step 4) while staying dedupe-safe.
+        key += "#" + article["_kev"]
+    return key
+
+
+def _seen_set(entries):
+    seen = set()
+    for entry in (entries or ()):
+        # seen_urls stores normalized keys; normalize defensively, but leave
+        # KEV keys (which carry a #cve fragment) untouched.
+        seen.add(entry if "#" in entry else normalize_url(entry))
+    return seen
+
+
+def dedupe(articles, seen=None):
+    """Drop URL duplicates and previously-seen items. Returns (kept, fresh)."""
+    seen_set = _seen_set(seen)
+    kept, fresh = [], set()
+    for article in articles:
+        key = dedupe_key(article)
+        if key in seen_set or key in fresh:
+            continue
+        fresh.add(key)
+        kept.append(article)
+    return kept, fresh
+
+
+def filter_window(articles, start_dt):
+    return [a for a in articles
+            if parse_date(a["published"]) is not None
+            and parse_date(a["published"]) >= start_dt]
+
+
+def compute_window(now_dt, state_data, lookback_hours, force_full):
+    """Effective window start. Explicit --lookback-hours wins; --force-full
+    (and missing state) mean the full default 72h; otherwise the state-based
+    max(last_successful_run - 12h, now - 168h)."""
+    if lookback_hours is not None:
+        return now_dt - timedelta(hours=lookback_hours), float(lookback_hours)
+    if not force_full:
+        last = state_data.get("last_successful_run")
+        last_dt = parse_date(last) if last else None
+        if last_dt is not None:
+            start = max(last_dt - timedelta(hours=12),
+                        now_dt - timedelta(hours=168))
+            hours = round((now_dt - start).total_seconds() / 3600, 1)
+            return start, hours
+    return now_dt - timedelta(hours=DEFAULT_LOOKBACK_HOURS), float(DEFAULT_LOOKBACK_HOURS)
+
+
+def assign_ids(articles):
+    def sort_key(a):
+        dt = parse_date(a["published"]) or datetime.min.replace(tzinfo=timezone.utc)
+        return (dt, a["url"])
+    ordered = sorted(articles, key=sort_key, reverse=True)
+    return [{"id": "a{:03d}".format(i), "source": a["source"], "title": a["title"],
+             "url": a["url"], "published": a["published"], "summary": a["summary"]}
+            for i, a in enumerate(ordered, 1)]
+
+
+# -------------------------------------------------------------------- outputs
+def load_seen(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_seen(path, keys):
+    unique = list(dict.fromkeys(keys))[-MAX_SEEN:]
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(unique) + "\n", encoding="utf-8")
+
+
+class _Progress:
+    """Cosmetic stderr progress for the orchestrator to watch: one
+    newline-terminated line per completed source, plus a start line and a
+    final `done in Ns` line. Never \r-overwritten, never tqdm, never touches
+    stdout, and never raises — progress is optional output."""
+
+    BAR_WIDTH = 20
+
+    def __init__(self, total, enabled=True):
+        self.total = total
+        self.enabled = bool(enabled) and total > 0
+        self.done = 0
+        self.ok = 0
+        self.err = 0
+        self.skip = 0
+        self._start = time.monotonic()
+        self._last_name = "-"
+        self._last_count = 0
+        self._last_secs = 0.0
+        if self.enabled:
+            self._emit()
+
+    def update(self, name, count, status, elapsed_ms):
+        if not self.enabled:
+            return
+        self.done += 1
+        self._last_name = name or "?"
+        self._last_count = count
+        self._last_secs = elapsed_ms / 1000.0
+        if status == "ok":
+            self.ok += 1
+        elif status == "error":
+            self.err += 1
+        else:
+            self.skip += 1
+        self._emit()
+
+    def _emit(self):
+        try:
+            filled = int(self.done * self.BAR_WIDTH / self.total)
+            bar = "█" * filled + "░" * (self.BAR_WIDTH - filled)
+            head = "[{}/{}] {} {}% ok={} err={} skip={}".format(
+                self.done, self.total, bar, int(round(self.done * 100 / self.total)),
+                self.ok, self.err, self.skip)
+            if self.done == 0:
+                tail = "last=- eta=-"
+            elif self.done < self.total:
+                eta = ((time.monotonic() - self._start) / self.done
+                       * (self.total - self.done))
+                tail = "last={} ({} arts, {:.1f}s) eta={}s".format(
+                    self._last_name, self._last_count, self._last_secs, int(eta))
+            else:
+                tail = "last={} ({} arts, {:.1f}s) done in {:.1f}s".format(
+                    self._last_name, self._last_count, self._last_secs,
+                    time.monotonic() - self._start)
+            sys.stderr.write(head + " " + tail + "\n")
+        except Exception:
+            pass  # cosmetic only: a write failure must never break the run
+
+
+# ----------------------------------------------------------------------- main
+def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
+        now_dt=None, data_dir=DATA_DIR, state_path=STATE_PATH, seen_path=SEEN_PATH,
+        app_config_path=DEFAULT_APP_CONFIG, logs_dir=None, progress=True,
+        now_fn=None, keep_state=False):
+    run_started = time.monotonic()
+    now_dt = now_dt or datetime.now(timezone.utc)
+    config_text = Path(config_path).read_text(encoding="utf-8")
+    parsed = parse_sources_yaml(config_text)
+    sources = []
+    for category in sorted(parsed["sources"]):
+        sources.extend(parsed["sources"][category])
+    state_data = state.load_state(state_path)
+    start_dt, hours = compute_window(now_dt, state_data, lookback_hours, force_full)
+
+    # App config is optional: a missing file just means defaults
+    # (logging on, 7-day retention) — sources.yaml is the only required one.
+    app_config = load_app_config(app_config_path)
+    logging_on = logutil.log_enabled(app_config)
+    retention = logutil.retention_days(app_config)
+    log_dir = Path(logs_dir) if logs_dir is not None else DEFAULT_LOGS_DIR
+    if logging_on:
+        logutil.rotate_logs(log_dir, retention)
+    logger = logutil.GatherLogger(log_dir, logging_on, now_fn=now_fn)
+    logger.info(
+        "START window_start={} hours={} force_full={} sources={} "
+        "sources_yaml={} log_file={} retention_days={} logging={}".format(
+            iso_utc(start_dt), hours, force_full, len(sources), config_path,
+            logutil.daily_log_path(log_dir, now_dt), retention, logging_on))
+
+    progresser = _Progress(len(sources), progress)
+
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = {pool.submit(_timed_fetch, s.get("name"), s.get("feed"),
+                               now_dt, start_dt): s for s in sources}
+        for future in concurrent.futures.as_completed(futures):
+            src = futures[future]
+            name = src.get("name")
+            try:
+                status, count, articles, error, elapsed_ms = future.result()
+            except Exception as exc:  # a worker must never crash the run
+                status, count, articles, error, elapsed_ms = \
+                    "error", 0, [], "unexpected: {}".format(exc), 0
+            results[name] = (status, count, articles, error, elapsed_ms)
+            progresser.update(name, count, status, elapsed_ms)
+            # Logged the moment the source finishes (not after the pool drains)
+            # so a slow or hung feed is visible while the run is still going;
+            # in_window/kept are only known after dedupe -> phase=collect line.
+            logger.info(
+                "source={} status={} feed={} fetched={} elapsed_ms={} "
+                "phase=fetch".format(
+                    name, status, src.get("feed"), count, elapsed_ms))
+            if status == "error" and error:
+                logger.error(
+                    "source={} GET {} User-Agent: {} elapsed_ms={} | {}".format(
+                        name, src.get("feed"), USER_AGENT, elapsed_ms, error))
+
+    # Per-source window + first-seen dedupe in source order: the same ordered
+    # stream the old global dedupe saw, so kept/fresh are unchanged, while
+    # each source keeps its own in_window/kept counts for logging.
+    seen_set = _seen_set([] if force_full else load_seen(seen_path))
+    kept, fresh = [], set()
+    per_source = {}
+    for src in sources:
+        name = src.get("name")
+        status, count, articles, error, elapsed_ms = results.get(
+            name, ("error", 0, [], "no result", 0))
+        for article in articles:
+            article["source"] = name
+        windowed = filter_window(articles, start_dt)
+        source_kept = 0
+        for article in windowed:
+            key = dedupe_key(article)
+            if key in seen_set or key in fresh:
+                continue
+            fresh.add(key)
+            kept.append(article)
+            source_kept += 1
+        per_source[name] = (status, count, len(windowed), source_kept,
+                            error, elapsed_ms)
+        logger.info(
+            "source={} status={} feed={} fetched={} in_window={} kept={} "
+            "elapsed_ms={} phase=collect".format(
+                name, status, src.get("feed"), count, len(windowed),
+                source_kept, elapsed_ms))
+        # Failure detail is logged the moment the fetch fails (completion
+        # loop above), so a hung pool still leaves every finished error on disk.
+
+    pool_articles = assign_ids(kept)
+
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    generated_at = iso_utc(now_dt)
+    (data_dir / "articles_pool.json").write_text(
+        json.dumps({"generated_at": generated_at, "articles": pool_articles},
+                   indent=2) + "\n", encoding="utf-8")
+    (data_dir / "gather_report.json").write_text(
+        json.dumps({"generated_at": generated_at, "lookback_hours": hours,
+                    "sources": [{"name": s.get("name"), "feed": s.get("feed"),
+                                 "status": per_source[s.get("name")][0],
+                                 "count": per_source[s.get("name")][1],
+                                 "error": per_source[s.get("name")][4],
+                                 "elapsed_ms": per_source[s.get("name")][5]}
+                                for s in sources]},
+                   indent=2) + "\n", encoding="utf-8")
+    if keep_state:
+        # Exploratory run: dedupe/windowing above still used the state, but
+        # nothing is written back — pool URLs stay re-discoverable.
+        logger.info("STATE KEPT: seen_urls.json and .state.json left "
+                    "unchanged (--keep-state)")
+    else:
+        old_seen = [] if force_full else load_seen(seen_path)
+        save_seen(seen_path, old_seen + list(fresh))
+
+        state_data["last_successful_run"] = generated_at
+        state_data["last_run_pool_size"] = len(pool_articles)
+        state.save_state(state_path, state_data)
+
+    statuses = [per_source[s.get("name")][0] for s in sources]
+    elapsed_s = time.monotonic() - run_started
+    logger.info(
+        "END pool={} ok={} err={} skip={} elapsed_s={:.1f} pool_file={} "
+        "report_file={}".format(
+            len(pool_articles), statuses.count("ok"), statuses.count("error"),
+            statuses.count("skipped"), elapsed_s,
+            data_dir / "articles_pool.json", data_dir / "gather_report.json"))
+    logger.close()
+
+    contributing = len({a["source"] for a in pool_articles})
+    for src in sources:
+        status, count, _, error, _ = results[src.get("name")]
+        line = "{:<36} {:<8} {:>4}".format(src.get("name") or "?", status, count)
+        if error:
+            line += "  {}".format(error)
+        print(line)
+    print("POOL: {} articles from {}/{} sources".format(
+        len(pool_articles), contributing, len(sources)))
+    if keep_state:
+        print("NOTE: --keep-state: dedupe state left unchanged "
+              "(seen_urls.json, .state.json not written)", file=sys.stderr)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Gather cyber news feeds into an article pool.")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="sources.yaml path")
+    parser.add_argument("--lookback-hours", type=int, default=None,
+                        help="override the effective lookback window (hours)")
+    parser.add_argument("--force-full", action="store_true",
+                        help="ignore state (full 72h window) and rebuild seen list")
+    parser.add_argument("--keep-state", action="store_true",
+                        help="read state for dedupe/windowing but leave "
+                             "seen_urls.json and .state.json untouched "
+                             "(exploratory runs; pool URLs stay re-discoverable)")
+    parser.add_argument("--app-config", default=str(DEFAULT_APP_CONFIG),
+                        help="app config path (logging settings)")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="suppress the per-source progress line on stderr")
+    args = parser.parse_args(argv)
+    try:
+        return run(config_path=args.config, lookback_hours=args.lookback_hours,
+                   force_full=args.force_full, app_config_path=args.app_config,
+                   progress=not args.no_progress, keep_state=args.keep_state)
+    except FileNotFoundError as exc:
+        print("error: config not found: {}".format(exc.filename or exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

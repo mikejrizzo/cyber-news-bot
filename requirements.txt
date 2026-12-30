@@ -1,0 +1,14 @@
+# cyber-news-bot has ZERO third-party runtime dependencies by design.
+#
+# The pipeline is Python 3.9+ standard library only (see AGENTS.md) and the
+# tests are stdlib `unittest`. Nothing below this comment line today.
+#
+# This file exists so agents and tooling have one documented setup command:
+#
+#     python3 -m pip install -r requirements.txt
+#
+# That command is a no-op today, and it is what an agent should run to
+# prepare an environment before building or running the pipeline.
+#
+# Package entries must only appear here if the stdlib-only rule is
+# deliberately lifted. No dev/test extras either — tests stay stdlib.

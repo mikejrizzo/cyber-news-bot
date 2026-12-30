@@ -1,0 +1,17 @@
+# Runtime artifacts (gather/pipeline outputs; all live in data/)
+data/
+clusters_*.json
+test_report_*.html
+logs/
+
+# Editor / tooling
+.vscode/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Local operator config (copy config.example.yaml -> config.yaml; never committed)
+config.yaml
