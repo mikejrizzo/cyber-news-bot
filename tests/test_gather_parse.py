@@ -112,6 +112,13 @@ class TestDatesAndText(unittest.TestCase):
         self.assertEqual(gather.parse_date("2026-12-27"),
                          datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc))
 
+    def test_sql_style_no_offset(self):
+        # Cisco PSIRT RSS serves "2026-12-21 21:31:42.0" (no offset -> UTC)
+        self.assertEqual(gather.parse_date("2026-12-21 21:31:42.0"),
+                         datetime(2026, 12, 21, 21, 31, 42, tzinfo=timezone.utc))
+        self.assertEqual(gather.parse_date("2026-12-21 21:31:42"),
+                         datetime(2026, 12, 21, 21, 31, 42, tzinfo=timezone.utc))
+
     def test_garbage(self):
         self.assertIsNone(gather.parse_date("not a date"))
         self.assertIsNone(gather.parse_date(""))
@@ -197,22 +204,95 @@ class TestKev(unittest.TestCase):
         self.assertEqual(art["_kev"], "CVE-2026-1234")
 
 
+NVD_VULNS = [
+    {"cve": {"id": "CVE-2026-4321", "published": "2026-12-27T15:00:00.000",
+             "descriptions": [{"lang": "es", "value": "descripcion"},
+                              {"lang": "en", "value": "Buffer <b>overflow</b> in Acme Router"}]}},
+    {"cve": {"id": "CVE-2026-0001", "published": "2026-12-20T00:00:00.000",
+             "descriptions": [{"lang": "en", "value": "before the window"}]}},
+    {"cve": {"id": "CVE-2026-9999", "published": "", "descriptions": []}},
+]
+
+
+class TestNvdApi(unittest.TestCase):
+    def test_api_url_window_stamps(self):
+        url = gather._nvd_api_url("https://services.nvd.nist.gov/rest/json/cves/2.0",
+                                  NOW - timedelta(hours=24), NOW)
+        self.assertIn("pubStartDate=2026-12-27T12:00:00.000Z", url)
+        self.assertIn("pubEndDate=2026-12-28T12:00:00.000Z", url)
+        self.assertIn("resultsPerPage=2000", url)
+
+    def test_parse_window_and_english_description(self):
+        arts = gather.parse_nvd_api(NVD_VULNS, NOW, NOW - timedelta(hours=24))
+        self.assertEqual([a["title"] for a in arts], ["NVD: CVE-2026-4321"])
+        self.assertEqual(arts[0]["url"],
+                         "https://nvd.nist.gov/vuln/detail/CVE-2026-4321")
+        self.assertEqual(arts[0]["published"], "2026-12-27T15:00:00+00:00")
+        self.assertEqual(arts[0]["summary"], "Buffer overflow in Acme Router")
+
+    def test_fetch_paginates_until_total(self):
+        urls = []
+        page1 = ('{"totalResults": 3, "vulnerabilities": ['
+                 '{"cve": {"id": "CVE-1"}}, {"cve": {"id": "CVE-2"}}]}')
+        page2 = '{"totalResults": 3, "vulnerabilities": [{"cve": {"id": "CVE-3"}}]}'
+
+        class Resp:
+            def __init__(self, payload):
+                self._body = payload.encode("utf-8")
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            urls.append(req.full_url)
+            return Resp(page2 if "startRecord=2" in req.full_url else page1)
+
+        old_urlopen = gather.urllib.request.urlopen
+        old_key = gather.os.environ.get("NVD_API_KEY")
+        gather.os.environ["NVD_API_KEY"] = "test-key"  # skips the rate-limit sleep
+
+        def restore():
+            setattr(gather.urllib.request, "urlopen", old_urlopen)
+            if old_key is None:
+                gather.os.environ.pop("NVD_API_KEY", None)
+            else:
+                gather.os.environ["NVD_API_KEY"] = old_key
+
+        self.addCleanup(restore)
+        gather.urllib.request.urlopen = fake_urlopen
+        vulns = gather.fetch_nvd_api(
+            "https://services.nvd.nist.gov/rest/json/cves/2.0",
+            NOW - timedelta(hours=24), NOW)
+        self.assertEqual([v["cve"]["id"] for v in vulns],
+                         ["CVE-1", "CVE-2", "CVE-3"])
+        self.assertEqual(len(urls), 2)
+        self.assertIn("startRecord=2", urls[1])
+
+
 class TestSourcesYamlParser(unittest.TestCase):
     def test_parses_real_sources_yaml(self):
         text = gather.DEFAULT_CONFIG.read_text(encoding="utf-8")
         parsed = gather.parse_sources_yaml(text)
         flat = [s for cat in parsed["sources"].values() for s in cat]
-        # count allowed to grow as sources are vetted; nulls must stay tracked explicitly
+        # count allowed to grow as sources are vetted; every source carries a feed
         self.assertGreaterEqual(len(flat), 31)
         self.assertEqual(len(parsed["sources"]), 3)
-        self.assertEqual(sum(1 for s in flat if s.get("feed") is None), 4)
+        self.assertEqual({s["name"] for s in flat if not s.get("feed")}, set())
         names = {s["name"] for s in flat}
-        self.assertIn("CISA KEV", names)
-        self.assertIn("BleepingComputer", names)
-        self.assertIn("The Record", names)
-        self.assertIn("The Register Security", names)
+        for want in ("CISA KEV", "BleepingComputer", "The Record",
+                     "The Register Security", "Cisco Security Advisories",
+                     "Palo Alto Networks", "Fortinet", "NVD"):
+            self.assertIn(want, names)
         kev = next(s for s in flat if s["name"] == "CISA KEV")
         self.assertIn(gather.KEV_FEED_MARKER, kev["feed"])
+        nvd = next(s for s in flat if s["name"] == "NVD")
+        self.assertIn(gather.NVD_API_MARKER, nvd["feed"])
 
 
 class TestWindowComputation(unittest.TestCase):

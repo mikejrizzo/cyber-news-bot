@@ -2,7 +2,7 @@
 """gather.py — feed aggregator (Deliverable 2). Stdlib only.
 
 Fetches every non-null feed in sources.yaml (ThreadPoolExecutor, 6 workers,
-25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON special case,
+25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON + NVD API 2.0 special cases,
 filters by the lookback window, dedupes normalized URLs, and writes
 data/articles_pool.json and data/gather_report.json, then updates
 data/seen_urls.json and records last_successful_run plus pool_date in
@@ -24,6 +24,7 @@ import concurrent.futures
 import email.utils
 import html as html_mod
 import json
+import os
 import re
 import sys
 import time
@@ -54,6 +55,11 @@ MAX_SEEN = 5000
 SUMMARY_LIMIT = 300
 KEV_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
 KEV_FEED_MARKER = "known_exploited_vulnerabilities.json"
+# NVD publishes no official RSS; sources.yaml carries the bare API 2.0
+# endpoint and this marker dispatches it to fetch_nvd_api/parse_nvd_api.
+NVD_API_MARKER = "services.nvd.nist.gov/rest/json/cves/2.0"
+NVD_PAGE_SIZE = 2000  # API 2.0 max results per request
+NVD_DETAIL_URL = "https://nvd.nist.gov/vuln/detail/{}"
 
 
 # ---------------------------------------------------------------- yaml parser
@@ -120,6 +126,16 @@ def parse_date(value):
             dt = datetime.fromisoformat(candidate)
         except ValueError:
             dt = None
+        if dt is None:
+            # SQL-style timestamps without offset, e.g. Cisco PSIRT RSS
+            # "2026-12-21 21:31:42.0" — 3.9's fromisoformat rejects them.
+            # Naive values are read as UTC below.
+            for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(value, fmt)
+                    break
+                except ValueError:
+                    continue
     if dt is None:
         try:
             dt = email.utils.parsedate_to_datetime(value)
@@ -231,6 +247,70 @@ def parse_kev_json(payload, now_dt, start_dt):
     return articles
 
 
+def _nvd_stamp(dt):
+    """NVD API 2.0 timestamp: UTC with millisecond precision and Z suffix."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _nvd_api_url(base_url, start_dt, now_dt):
+    """Windowed NVD API 2.0 query URL (server-side pubStartDate/pubEndDate)."""
+    return "{}?resultsPerPage={}&pubStartDate={}&pubEndDate={}".format(
+        base_url, NVD_PAGE_SIZE, _nvd_stamp(start_dt), _nvd_stamp(now_dt))
+
+
+def parse_nvd_api(vulns, now_dt, start_dt):
+    """NVD API 2.0 special case: one article per CVE published inside
+    [start, now] (the query is windowed server-side; re-checked here)."""
+    articles = []
+    for vuln in vulns:
+        cve = vuln.get("cve") or {}
+        cve_id = (cve.get("id") or "").strip()
+        published = parse_date(cve.get("published") or "")
+        if published is None or not cve_id:
+            continue
+        if not (start_dt <= published <= now_dt):
+            continue
+        desc = ""
+        for item in cve.get("descriptions", []):
+            if item.get("lang", "").lower().startswith("en"):
+                desc = item.get("value", "")
+                break
+        articles.append({
+            "title": "NVD: {}".format(cve_id),
+            "url": NVD_DETAIL_URL.format(cve_id),
+            "published": iso_utc(published),
+            "summary": clean_text(desc),
+        })
+    return articles
+
+
+def fetch_nvd_api(base_url, start_dt, now_dt):
+    """Fetch the windowed CVE list from the NVD API 2.0, paginating via
+    startRecord; returns the combined 'vulnerabilities' entries. Anonymous
+    use is rate-limited at 5 requests/30s, so pause between pages unless
+    NVD_API_KEY is set."""
+    url = _nvd_api_url(base_url, start_dt, now_dt)
+    headers = {"User-Agent": USER_AGENT}
+    api_key = os.environ.get("NVD_API_KEY", "").strip()
+    if api_key:
+        headers["apiKey"] = api_key
+    vulns, fetched, total = [], 0, None
+    while total is None or fetched < total:
+        page_url = url if fetched == 0 else "{}&startRecord={}".format(url, fetched)
+        req = urllib.request.Request(page_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            page = json.loads(resp.read().decode("utf-8", "replace"))
+        page_vulns = page.get("vulnerabilities", [])
+        total = int(page.get("totalResults", 0))
+        if not page_vulns:
+            break
+        vulns.extend(page_vulns)
+        fetched += len(page_vulns)
+        if fetched < total and not api_key:
+            time.sleep(7)  # NIST anonymous limit: 5 requests per rolling 30s
+    return vulns
+
+
 # ------------------------------------------------------------- fetch + filter
 def fetch_feed(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -242,6 +322,13 @@ def fetch_source(name, feed_url, now_dt, start_dt):
     """Fetch + parse one source. Returns (status, count, articles, error)."""
     if not feed_url:
         return "skipped", 0, [], None
+    if NVD_API_MARKER in feed_url:
+        try:
+            vulns = fetch_nvd_api(feed_url, start_dt, now_dt)
+            articles = parse_nvd_api(vulns, now_dt, start_dt)
+        except Exception as exc:
+            return "error", 0, [], _fetch_error(exc)
+        return "ok", len(articles), articles, None
     try:
         raw = fetch_feed(feed_url)
     except Exception as exc:

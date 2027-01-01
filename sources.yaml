@@ -73,7 +73,7 @@ sources:
       feed: "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
     - name: "NVD"
       url: "https://nvd.nist.gov"
-      feed: null
+      feed: "https://services.nvd.nist.gov/rest/json/cves/2.0"
   vendor_portals:
     - name: "Microsoft Security Response Center"
       url: "https://msrc.microsoft.com/blog"
@@ -83,13 +83,13 @@ sources:
       feed: "https://security.googleblog.com/feeds/posts/default"
     - name: "Cisco Security Advisories"
       url: "https://sec.cisco.com/advisories"
-      feed: null
+      feed: "https://sec.cloudapps.cisco.com/security/center/psirtrss20/CiscoSecurityAdvisory.xml"
     - name: "Palo Alto Networks"
       url: "https://security.paloaltonetworks.com"
-      feed: null
+      feed: "https://security.paloaltonetworks.com/rss.xml"
     - name: "Fortinet"
-      url: "https://www.fortinet.com/blog"
-      feed: null
+      url: "https://fortiguard.fortinet.com/psirt"
+      feed: "https://filestore.fortinet.com/fortiguard/rss/ir.xml"
     # --- Vendor/threat-research blogs surfaced by PSW show notes, feeds verified 2026-12-28 ---
     - name: "Malwarebytes Labs"
       url: "https://www.malwarebytes.com/blog"
