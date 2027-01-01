@@ -6,10 +6,12 @@ SOURCES LIST) and the SOURCES LIST rows collector. bot.py imports and
 re-exports build_html/TEMPLATES, so callers keep importing bot.
 
 Design-gate rule: all additive UI must sit between the
-<!--BRIEFING-WIDGET--> markers — shell_check.py strips that block (plus
-the two navbar button lines and the generated-at span) before hashing the
-frozen shell, so per-run data can live inside the markers.
+<!--BRIEFING-WIDGET--> markers or the CVE box's <!--CVE-BOX--> markers —
+shell_check.py strips both blocks (plus the two navbar button lines and the
+generated-at span) before hashing the frozen shell, so per-run data can
+live inside the markers.
 """
+import html
 import json
 import os
 from datetime import datetime, timezone
@@ -40,15 +42,28 @@ def _read_json_or_none(path):
         return None
 
 
+def _display_status(raw_status):
+    """Feed column value for the SOURCES LIST: "OK" when the gather entry
+    fetched successfully ("ok"), "Failed" for any failed source ("error",
+    including the no-feed error, and "failed"), and "—" when the status is
+    missing or unrecognized."""
+    if raw_status == "ok":
+        return "OK"
+    if raw_status in ("error", "failed"):
+        return "Failed"
+    return "—"
+
+
 def collect_sources_data(pool_path=DEFAULT_POOL,
                          sources_yaml_path=SOURCES_YAML_PATH,
                          gather_report_path=GATHER_REPORT_PATH):
     """Rows for the SOURCES LIST widget: every source queried in sources.yaml
     (with its category), how many articles it contributed to the pool, and
-    its fetch status from gather_report.json ("—" when the report is missing
-    or the source is absent from it). Missing/unreadable inputs degrade to
-    count 0 / status "—" — this never raises. Order follows sources.yaml;
-    pool-only sources (stale yaml) are appended with category "—"."""
+    its fetch status from gather_report.json as "OK" or "Failed" ("—" when
+    the report is missing or the source is absent from it). Missing/unreadable
+    inputs degrade to count 0 / status "—" — this never raises. Order follows
+    sources.yaml; pool-only sources (stale yaml) are appended with category
+    "—"."""
     import gather  # local import: reuse the hand-rolled sources.yaml parser
     try:
         categories = gather.parse_sources_yaml(
@@ -66,7 +81,7 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
     entries = report.get("sources") if isinstance(report, dict) else None
     for entry in entries or []:
         if isinstance(entry, dict) and entry.get("name"):
-            status_by_name[entry["name"]] = entry.get("status") or "—"
+            status_by_name[entry["name"]] = _display_status(entry.get("status"))
     rows = []
     seen = set()
     for category, items in categories.items():
@@ -92,17 +107,19 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
 # the widget block and the navbar button lines (past-reports + sources-list)
 # before hashing the shell. The page date is carried on the button as
 # data-page-date (JS falls back to the filename, then the client date).
-# Shared overlay chrome: both widgets (Past Reports calendar, SOURCES
-# LIST) use ONE overlay/panel/titlebar/close-button pattern; only the
-# panel-specific rules sit in the per-widget CSS below.
+# Shared overlay chrome: every overlay widget (Past Reports calendar,
+# SOURCES LIST, CVE detail panel) uses ONE overlay/panel/titlebar/close-button
+# pattern; only the panel-specific rules sit in the per-widget CSS below.
+# The CVE detail ids are selector extensions only — OVERLAY_CSS itself lives
+# inside the stripped widget markers, so the design guard never sees them.
 OVERLAY_CSS = """
         /* shared briefing overlay chrome (panel z-index 1100) */
-        #briefing-widget-overlay, #sources-widget-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: center; justify-content: center; }
-        #briefing-widget-overlay.open, #sources-widget-overlay.open { display: flex; }
-        #briefing-widget-panel, #sources-widget-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); max-height: calc(100vh - 24px); overflow-y: auto; font-family: 'Rajdhani', sans-serif; color: #ccc; }
+        #briefing-widget-overlay, #sources-widget-overlay, #cve-detail-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: center; justify-content: center; }
+        #briefing-widget-overlay.open, #sources-widget-overlay.open, #cve-detail-overlay.open { display: flex; }
+        #briefing-widget-panel, #sources-widget-panel, #cve-detail-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); max-height: calc(100vh - 24px); overflow-y: auto; font-family: 'Rajdhani', sans-serif; color: #ccc; }
         .bw-titlebar, .sw-titlebar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
         .bw-titlebar span, .sw-titlebar span { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }
-        #bw-close, #sources-close { background: transparent; border: 1px solid #FF5E00; color: #FF5E00; cursor: pointer; padding: 2px 9px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; transition: 0.3s; }
+        #bw-close, #sources-close, #cve-detail-close { background: transparent; border: 1px solid #FF5E00; color: #FF5E00; cursor: pointer; padding: 2px 9px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; transition: 0.3s; }
 """
 
 WIDGET_CSS = """
@@ -333,7 +350,8 @@ SOURCES_WIDGET_JS = r"""
     var rendered = false;
 
     // load() renders the build-time rows JSON (script#sources-data) once:
-    // NAME | CATEGORY | ARTICLES FROM THE POOL | FEED STATUS ("—" = unknown).
+    // NAME | CATEGORY | ARTICLES FROM THE POOL | FEED STATUS (OK / Failed,
+    // "—" = unknown).
     function load() {
         if (rendered) { return; }
         rendered = true;
@@ -342,8 +360,8 @@ SOURCES_WIDGET_JS = r"""
         catch (e) { sources = []; }
         var html = "";
         sources.forEach(function (s) {
-            var cls = s.status === "ok" ? " sw-ok"
-                : (s.status === "error" ? " sw-error" : "");
+            var cls = s.status === "OK" ? " sw-ok"
+                : (s.status === "Failed" ? " sw-error" : "");
             html += '<div class="sw-row"><span class="sw-name">' + s.name + '</span>'
                 + '<span class="sw-cat">' + s.category + '</span>'
                 + '<span class="sw-count">' + s.count + '</span>'
@@ -377,8 +395,228 @@ GENERATED_AT_JS = r"""
 """
 
 
+# ------------------------------------------------------------------- CVE box
+# D: CVE intelligence box. Input is the frozen data/cves.json contract:
+# {cve_date, updated, cves: {<CVE-id>: {id, published, last_modified, status,
+# source_identifier, description, cvss: {version, score, severity, vector},
+# weaknesses: [...], references: [...], raw}}} — records with a missing/null
+# cvss.severity group as UNRATED. Everything the box adds (block CSS, markup,
+# the per-run JSON payload, JS) sits between the exact <!--CVE-BOX-->
+# markers; shell_check.py strips the whole block, and the box itself sits in
+# the un-hashed gap between the intel-feed div and <footer>, so the frozen
+# baseline is untouched. `raw` NEVER reaches the page: the embedded payload
+# strips it, build-time rows are html.escape()d, and the click-time detail
+# fill escapes every payload value before injecting it.
+CVE_GROUP_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNRATED")
+
+# Badge/label palette: orange family = alarm, cyan = data, gray = unrated.
+CVE_SEVERITY_COLORS = {
+    "CRITICAL": "#FF5E00",
+    "HIGH": "#FF8A3D",
+    "MEDIUM": "#FFC400",
+    "LOW": "#00B2FF",
+    "UNRATED": "#888",
+}
+
+CVE_BOX_CSS = """
+        /* D: CVE box (block-local rules; overlay chrome is in OVERLAY_CSS) */
+        .cve-box {{ border: 1px solid #222; border-left: 4px solid #00B2FF; background: rgba(26,26,26,0.6); padding: 16px 20px; margin-top: 20px; }}
+        .cve-box-title {{ font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }}
+        .cve-box-meta {{ font-size: 0.75rem; color: #888; margin-top: 4px; }}
+        .cve-group {{ border-top: 1px solid #161616; }}
+        .cve-group summary {{ cursor: pointer; font-family: 'Orbitron', sans-serif; font-size: 0.7rem; letter-spacing: 1px; text-transform: uppercase; padding: 8px 0; color: #ccc; list-style: none; }}
+        .cve-group summary::-webkit-details-marker {{ display: none; }}
+        .cve-group summary::before {{ content: '\\25B8 '; color: #00B2FF; }}
+        .cve-group[open] summary::before {{ content: '\\25BE '; }}
+        .cve-row {{ display: grid; grid-template-columns: auto 52px 1fr; gap: 10px; align-items: baseline; padding: 5px 6px; cursor: pointer; border: 1px solid transparent; }}
+        .cve-row:hover {{ border-color: rgba(0,178,255,0.4); background: rgba(0,178,255,0.05); }}
+        .cve-id {{ font-family: 'Orbitron', sans-serif; font-size: 0.75rem; color: #fff; white-space: nowrap; }}
+        .cve-score {{ font-family: 'Orbitron', sans-serif; font-size: 0.7rem; text-align: center; padding: 1px 6px; border: 1px solid currentColor; }}
+        .cve-desc {{ color: #ccc; font-size: 0.9rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+        .cve-empty {{ color: #888; font-size: 0.9rem; padding: 8px 0 4px 0; }}
+        .cve-detail-trigger {{ display: none; }}
+        #cve-detail-panel {{ width: 640px; }}
+        .cve-detail-label {{ font-family: 'Orbitron', sans-serif; font-size: 0.6rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 1px; margin: 12px 0 2px 0; }}
+        .cve-kv {{ display: grid; grid-template-columns: 130px 1fr; gap: 8px; font-size: 0.85rem; border-bottom: 1px solid #161616; padding: 4px 0; }}
+        .cve-kv span:first-child {{ color: #888; text-transform: uppercase; font-size: 0.7rem; }}
+        .cve-kv a {{ color: #FF5E00; text-decoration: none; overflow-wrap: anywhere; }}
+"""
+
+# Detail panel: shared chrome classes/ids (see OVERLAY_CSS) + a hidden
+# sentinel button so the row-click handler opens the panel through the same
+# bwBindOverlay controller as the navbar widgets (click() works while the
+# button is display:none; the overlay covers the page, so a row can only be
+# clicked while the panel is closed and the toggle semantics stay sane).
+CVE_DETAIL_HTML = """    <button id="cve-detail-btn" type="button" class="cve-detail-trigger" aria-hidden="true" tabindex="-1"></button>
+    <div id="cve-detail-overlay">
+        <div id="cve-detail-panel">
+            <div class="bw-titlebar"><span id="cve-detail-title">CVE Detail</span><button id="cve-detail-close" type="button">&#10005;</button></div>
+            <div class="cve-detail-label">GENERAL</div>
+            <div id="cve-detail-general"></div>
+            <div class="cve-detail-label">CVSS</div>
+            <div id="cve-detail-cvss"></div>
+            <div class="cve-detail-label">WEAKNESSES</div>
+            <div id="cve-detail-weaknesses"></div>
+            <div class="cve-detail-label">REFERENCES</div>
+            <div id="cve-detail-references"></div>
+        </div>
+    </div>"""
+
+CVE_BOX_JS = r"""
+(function () {
+    "use strict";
+    var dataEl = document.getElementById("cve-data");
+    var detail = null;
+    if (dataEl) {
+        try { detail = JSON.parse(dataEl.textContent); } catch (e) { detail = null; }
+    }
+
+    function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+    function kv(label, valueHtml) {
+        return '<div class="cve-kv"><span>' + esc(label) + "</span><span>" + valueHtml + "</span></div>";
+    }
+    function show(v) {
+        return (v === undefined || v === null || v === "") ? "&mdash;" : esc(v);
+    }
+
+    // fill() renders one record from the embedded payload into the panel.
+    function fill(cid, record) {
+        document.getElementById("cve-detail-title").textContent = cid;
+        var cvss = record.cvss || {};
+        document.getElementById("cve-detail-general").innerHTML =
+            kv("CVE ID", esc(cid)) +
+            kv("Status", show(record.status)) +
+            kv("Published", show(record.published)) +
+            kv("Last Modified", show(record.last_modified)) +
+            kv("Source", show(record.source_identifier)) +
+            kv("Description", show(record.description));
+        document.getElementById("cve-detail-cvss").innerHTML =
+            kv("Version", show(cvss.version)) +
+            kv("Score", show(cvss.score)) +
+            kv("Severity", show(cvss.severity)) +
+            kv("Vector", show(cvss.vector));
+        var weak = record.weaknesses || [];
+        document.getElementById("cve-detail-weaknesses").innerHTML =
+            weak.length ? kv("CWE", weak.map(esc).join(", ")) : kv("CWE", "&mdash;");
+        var refs = record.references || [];
+        if (!refs.length) {
+            document.getElementById("cve-detail-references").innerHTML = kv("URL", "&mdash;");
+        } else {
+            var htmlOut = "";
+            refs.forEach(function (u) {
+                htmlOut += kv("URL", '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + esc(u) + "</a>");
+            });
+            document.getElementById("cve-detail-references").innerHTML = htmlOut;
+        }
+    }
+
+    document.addEventListener("click", function (e) {
+        if (!detail || !e.target || !e.target.closest) { return; }
+        var row = e.target.closest(".cve-row");
+        if (!row) { return; }
+        var cid = row.getAttribute("data-cve");
+        var record = detail[cid];
+        if (!record) { return; }
+        fill(cid, record);
+        document.getElementById("cve-detail-btn").click();
+    });
+
+    window.bwBindOverlay("cve-detail-btn", "cve-detail-overlay", "cve-detail-close");
+})();
+"""
+
+
+def _cve_group(record):
+    """CRITICAL/HIGH/MEDIUM/LOW from cvss.severity (case-insensitive);
+    anything missing or unknown falls into UNRATED."""
+    cvss = record.get("cvss")
+    severity = cvss.get("severity") if isinstance(cvss, dict) else None
+    severity = severity.upper().strip() if isinstance(severity, str) else ""
+    return severity if severity in CVE_GROUP_ORDER else "UNRATED"
+
+
+def _cve_score(record):
+    """Numeric cvss.score or None (bool is excluded: JSON true is not a score)."""
+    cvss = record.get("cvss")
+    score = cvss.get("score") if isinstance(cvss, dict) else None
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return None
+    return score
+
+
+def build_cve_block(cve_data):
+    """Render the CVE box for one cves.json payload; returns "" when the
+    dataset is absent, so a build without data/cves.json matches today's."""
+    if cve_data is None:
+        return ""
+    cves = cve_data.get("cves")
+    cves = cves if isinstance(cves, dict) else {}
+
+    groups = {sev: [] for sev in CVE_GROUP_ORDER}
+    payload = {}
+    for cid in sorted(cves):
+        record = cves[cid]
+        if not isinstance(record, dict):
+            continue
+        groups[_cve_group(record)].append((cid, record))
+        payload[cid] = {k: v for k, v in record.items() if k != "raw"}
+
+    if cves:
+        body = ""
+        for sev in CVE_GROUP_ORDER:
+            rows = groups[sev]
+            if not rows:
+                continue  # zero-count severity groups are omitted entirely
+            # Rated groups: highest CVSS first (id breaks ties). UNRATED has
+            # nothing meaningful to rank by, so it stays deterministic on id.
+            if sev == "UNRATED":
+                rows.sort(key=lambda cr: cr[0])
+            else:
+                rows.sort(key=lambda cr: (-(_cve_score(cr[1]) or -1.0), cr[0]))
+            color = CVE_SEVERITY_COLORS[sev]
+            rows_html = ""
+            for cid, record in rows:
+                score = _cve_score(record)
+                description = record.get("description")
+                description = html.escape(str(description)) if description is not None else ""
+                rows_html += (
+                    '<div class="cve-row" data-cve="{cid}" title="{desc}">'
+                    '<span class="cve-id">{cid}</span>'
+                    '<span class="cve-score" style="color: {color};">{score}</span>'
+                    '<span class="cve-desc">{desc}</span>'
+                    "</div>").format(cid=html.escape(cid), desc=description,
+                                     color=color, score=str(score) if score is not None else "&mdash;")
+            body += ('<details class="cve-group"><summary>'
+                     '<span style="color: {color};">{sev} ({count})</span>'
+                     "</summary>{rows}</details>").format(
+                         color=color, sev=sev, count=len(rows), rows=rows_html)
+    else:
+        body = '<div class="cve-empty">no CVEs collected for this cycle</div>'
+
+    payload_json = json.dumps(payload).replace("<", "\\u003c")
+    dataset_date = html.escape(str(cve_data.get("cve_date") or "unknown"))
+    updated = html.escape(str(cve_data.get("updated") or "unknown"))
+    return """    <!--CVE-BOX-->
+    <section class="cve-box" aria-label="CVE intelligence">
+        <div class="cve-box-title">CVE Intelligence</div>
+        <div class="cve-box-meta">Dataset {dataset_date} · updated {updated} · click a row for details</div>
+        {body}
+    </section>
+{detail}
+    <style>{css}    </style>
+    <script type="application/json" id="cve-data">{payload_json}</script>
+    <script>{js}    </script>
+    <!--/CVE-BOX-->
+""".format(dataset_date=dataset_date, updated=updated, body=body,
+           detail=CVE_DETAIL_HTML, css=CVE_BOX_CSS, payload_json=payload_json,
+           js=CVE_BOX_JS)
+
+
 def build_html(news_json, config, date_str=None, generated_at=None,
-               sources_data=None):
+               sources_data=None, cve_data=None):
     """Render the standalone report page.
 
     generated_at: build instant for the header's generated-at stamp
@@ -386,6 +624,8 @@ def build_html(news_json, config, date_str=None, generated_at=None,
     per run so render -> write -> staged byte-compare stay stable.
     sources_data: SOURCES LIST rows (collect_sources_data() output; default:
     collected from the default pool / sources.yaml / gather_report.json).
+    cve_data: parsed data/cves.json payload for the CVE box (None: the box
+    is omitted entirely, as if the dataset never existed).
     """
     # Optional: --date overrides the report date shown in the page header.
     # Default call renders exactly as before (today's date).
@@ -400,6 +640,9 @@ def build_html(news_json, config, date_str=None, generated_at=None,
         sources_data = collect_sources_data()
     # '<' escaped so a source name can never terminate the JSON <script> tag.
     sources_json = json.dumps(sources_data).replace("<", "\\u003c")
+    # D: CVE box between the feed and the footer; "" when the dataset is
+    # absent, so builds without data/cves.json stay byte-identical to before.
+    cve_block = build_cve_block(cve_data)
     generated_iso = generated_at.isoformat()
     generated_utc_label = generated_at.strftime("%Y-%m-%d %H:%M")
 
@@ -518,7 +761,7 @@ def build_html(news_json, config, date_str=None, generated_at=None,
             <p>Operational Report // {date_str} <span id="generated-at" data-generated-at="{generated_iso}">Generated {generated_utc_label} UTC</span></p>
         </div>
         <div class="intel-feed">{content_html}</div>
-    </div>
+{cve_block}    </div>
     <footer>Generated automatically by {PRODUCT_NAME}</footer>
     <!--BRIEFING-WIDGET-->
     <style>

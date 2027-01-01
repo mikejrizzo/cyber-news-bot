@@ -1,0 +1,123 @@
+{
+  "cve_date": "2026-12-28",
+  "updated": "2026-12-28 16:04:11+00:00",
+  "cves": {
+    "CVE-2026-1001": {
+      "id": "CVE-2026-1001",
+      "published": "2026-12-27T14:15:00",
+      "last_modified": "2026-12-28T09:02:00",
+      "status": "Modified",
+      "source_identifier": "security@acme.example",
+      "description": "Heap buffer overflow in Acme Widget <parser> & renderer allows a remote attacker to execute arbitrary code when a crafted document is opened.",
+      "cvss": {
+        "version": "3.1",
+        "score": 9.8,
+        "severity": "Critical",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+      },
+      "weaknesses": ["CWE-787"],
+      "references": [
+        "https://acme.example/advisory/1001",
+        "https://tracker.example/CVE-2026-1001"
+      ],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1007": {
+      "id": "CVE-2026-1007",
+      "published": "2026-12-28T02:00:00",
+      "last_modified": "2026-12-28T02:00:00",
+      "status": "Awaiting Analysis",
+      "source_identifier": "audit@kernel.example",
+      "description": "Missing permission check in KernelEx syscall path grants local users full administrative privileges.",
+      "cvss": {
+        "version": "3.1",
+        "score": 10.0,
+        "severity": "Critical",
+        "vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"
+      },
+      "weaknesses": ["CWE-862"],
+      "references": ["https://kernel.example/sa-2026-100"],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1002": {
+      "id": "CVE-2026-1002",
+      "published": "2026-12-27T08:00:00",
+      "last_modified": "2026-12-27T08:00:00",
+      "status": "Analysis",
+      "source_identifier": "psirt@router.example",
+      "description": "Command injection in RouterOS CLI export endpoint lets an authenticated operator run shell commands as root.",
+      "cvss": {
+        "version": "3.1",
+        "score": 8.1,
+        "severity": "High",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+      },
+      "weaknesses": ["CWE-77"],
+      "references": ["https://router.example/cve/1002"],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1003": {
+      "id": "CVE-2026-1003",
+      "published": "2026-12-26T12:00:00",
+      "last_modified": "2026-12-26T12:00:00",
+      "status": "Analysis",
+      "source_identifier": "cert@example.gov",
+      "description": "Cross-site request forgery in the admin console of TaskBoard Pro allows changing settings when an admin visits a hostile page.",
+      "cvss": {
+        "version": "3.1",
+        "score": 6.5,
+        "severity": "Medium",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
+      },
+      "weaknesses": ["CWE-352"],
+      "references": ["https://example.gov/advisories/ia-26-361"],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1004": {
+      "id": "CVE-2026-1004",
+      "published": "2026-12-26T06:30:00",
+      "last_modified": "2026-12-26T06:30:00",
+      "status": "Analysis",
+      "source_identifier": "sec@printer.example",
+      "description": "Information disclosure via unauthenticated JSON endpoint exposes the last ten print job titles.",
+      "cvss": {
+        "version": "3.1",
+        "score": 3.3,
+        "severity": "Low",
+        "vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N"
+      },
+      "weaknesses": ["CWE-200"],
+      "references": ["https://printer.example/psa-2026-11"],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1005": {
+      "id": "CVE-2026-1005",
+      "published": "2026-12-25T18:00:00",
+      "last_modified": "2026-12-25T18:00:00",
+      "status": "Awaiting Analysis",
+      "source_identifier": "researcher@example.org",
+      "description": "Directory traversal in PhotoVault import lets a local user read files outside the picture library.",
+      "cvss": null,
+      "weaknesses": ["CWE-22"],
+      "references": [],
+      "raw": {"cve": {"must": "never reach the page"}}
+    },
+    "CVE-2026-1006": {
+      "id": "CVE-2026-1006",
+      "published": "2026-12-25T09:45:00",
+      "last_modified": "2026-12-25T09:45:00",
+      "status": "Reserved",
+      "source_identifier": "cve@example.mitre",
+      "description": "Use-after-free in MediaForge codec negotiation; CVSS assigned without a severity label.",
+      "cvss": {
+        "version": "3.1",
+        "score": 5.0,
+        "severity": null,
+        "vector": null
+      },
+      "weaknesses": [],
+      "references": [],
+      "raw": {"cve": {"must": "never reach the page"}}
+    }
+  }
+}

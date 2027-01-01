@@ -25,8 +25,8 @@ DATE = "2026-12-28"
 PRODUCT = "Daily Cyber Security News Roundup"
 GENERATED_AT = datetime(2026, 12, 28, 18, 0, 0, tzinfo=timezone.utc)
 SOURCES_FIXTURE = [
-    {"name": "Outlet A", "category": "news_sites", "count": 3, "status": "ok"},
-    {"name": "Outlet B", "category": "authorities", "count": 0, "status": "error"},
+    {"name": "Outlet A", "category": "news_sites", "count": 3, "status": "OK"},
+    {"name": "Outlet B", "category": "authorities", "count": 0, "status": "Failed"},
     {"name": "Outlet C", "category": "news_sites", "count": 1, "status": "—"},
 ]
 
@@ -162,6 +162,12 @@ class TestSourcesWidget(unittest.TestCase):
                        "JSON.parse(dataEl.textContent)"):
             self.assertIn(marker, self.html, marker)
 
+    def test_widget_status_class_map_covers_ok_and_failed(self):
+        # labels come from bot.collect_sources_data: OK / Failed / —
+        self.assertIn('s.status === "OK" ? " sw-ok"', self.html)
+        self.assertIn('s.status === "Failed" ? " sw-error"', self.html)
+        self.assertNotIn('s.status === "ok"', self.html)
+
     def test_collect_counts_categories_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -179,14 +185,15 @@ class TestSourcesWidget(unittest.TestCase):
             rows = bot.collect_sources_data(pool_path=str(pool_path),
                                             sources_yaml_path=str(yaml_path),
                                             gather_report_path=str(report_path))
-            # rows follow sources.yaml document order (categories as listed)
+            # rows follow sources.yaml document order (categories as listed);
+            # statuses are the display labels: ok -> OK, error -> Failed
             self.assertEqual(rows, [
                 {"name": "Outlet A", "category": "news_sites",
-                 "count": 3, "status": "ok"},
+                 "count": 3, "status": "OK"},
                 {"name": "Outlet C", "category": "news_sites",
                  "count": 1, "status": "—"},
                 {"name": "Outlet B", "category": "authorities",
-                 "count": 0, "status": "error"},
+                 "count": 0, "status": "Failed"},
             ])
 
     def test_missing_gather_report_degrades_to_dash(self):
@@ -316,7 +323,7 @@ class TestContentAwareStamp(unittest.TestCase):
         first = render_html()
         changed = SOURCES_FIXTURE + [
             {"name": "Outlet D", "category": "news_sites", "count": 2,
-             "status": "ok"}]
+             "status": "OK"}]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.stage_page(root, first)

@@ -1,0 +1,274 @@
+"""CVE box: severity-grouped collapsible section + detail widget, and the
+Failed source-feed status. All offline — the frozen data/cves.json contract
+is mirrored by tests/fixtures/cves_sample.json; no network, no publish."""
+import contextlib
+import io
+import json
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE.parent / "src"))
+sys.path.insert(0, str(_HERE))
+
+import bot
+import shell_check
+from test_bot_validate import make_clusters, make_pool, write_json
+
+FIXTURE_PATH = _HERE / "fixtures" / "cves_sample.json"
+SAMPLE = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+DATE = "2026-12-28"
+GENERATED_AT = datetime(2026, 12, 28, 18, 0, 0, tzinfo=timezone.utc)
+SOURCES_FIXTURE = [
+    {"name": "Outlet A", "category": "news_sites", "count": 3, "status": "OK"},
+    {"name": "Outlet B", "category": "authorities", "count": 0, "status": "Failed"},
+]
+ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNRATED")
+
+
+def render_html(cve_data=SAMPLE):
+    pool = make_pool()
+    index = {a["id"]: a for a in pool["articles"]}
+    clusters = make_clusters(
+        [["a001"], ["a002"], ["a003"], ["a004"], ["a005"], ["a006"]])
+    resolved, errors = bot.validate_and_resolve(clusters, index)
+    assert not errors, errors
+    resolved = bot.rank_stories(resolved, clusters, index)
+    return bot.build_html(resolved, {"sources": []}, DATE,
+                          generated_at=GENERATED_AT,
+                          sources_data=SOURCES_FIXTURE,
+                          cve_data=cve_data)
+
+
+def cve_block(html):
+    start = html.index("<!--CVE-BOX-->")
+    end = html.index("<!--/CVE-BOX-->")
+    return html[start:end]
+
+
+class TestCveSectionRendering(unittest.TestCase):
+    def setUp(self):
+        self.html = render_html()
+        self.block = cve_block(self.html)
+
+    def test_markers_present_once_after_feed_before_footer(self):
+        self.assertEqual(self.html.count("<!--CVE-BOX-->"), 1)
+        self.assertEqual(self.html.count("<!--/CVE-BOX-->"), 1)
+        self.assertLess(self.html.index('<div class="intel-feed"'),
+                        self.html.index("<!--CVE-BOX-->"))
+        self.assertLess(self.html.index("<!--/CVE-BOX-->"),
+                        self.html.index("<footer"))
+
+    def test_groups_fixed_order_with_counts(self):
+        labels = ["{} ({})".format(sev, n) for sev, n in
+                  zip(ORDER, (2, 1, 1, 1, 2))]
+        positions = [self.block.index(l) for l in labels]
+        self.assertEqual(positions, sorted(positions))
+        # every group summary is wrapped in a collapsed <details> group
+        self.assertEqual(self.block.count('<details class="cve-group"'), 5)
+        self.assertEqual(self.block.count("<summary>"), 5)
+
+    def test_zero_count_severity_omitted(self):
+        criticals = {k: v for k, v in SAMPLE["cves"].items()
+                     if (v.get("cvss") or {}).get("severity") == "Critical"}
+        block = cve_block(render_html(
+            cve_data={"cve_date": "2026-12-28", "updated": "x",
+                      "cves": criticals}))
+        self.assertIn("CRITICAL (2)", block)
+        for sev in ORDER[1:]:
+            self.assertNotIn(sev + " (", block)
+
+    def test_rows_sorted_score_desc_within_group(self):
+        self.assertLess(self.block.index("CVE-2026-1007"),   # 10.0 above
+                        self.block.index("CVE-2026-1001"))   # 9.8
+        # UNRATED (no usable score) is deterministic: id order
+        self.assertLess(self.block.index("CVE-2026-1005"),
+                        self.block.index("CVE-2026-1006"))
+
+    def test_row_has_id_score_and_escaped_description(self):
+        self.assertIn("CVE-2026-1001", self.block)
+        self.assertIn(">9.8<", self.block)      # score badge
+        self.assertIn(">10.0<", self.block)
+        self.assertIn("&lt;parser&gt; &amp; renderer", self.block)
+        self.assertNotIn("<parser>", self.block)  # never injected raw
+        self.assertEqual(self.block.count('class="cve-row"'), 7)
+
+    def test_descriptions_never_wrap(self):
+        rules = {}
+        for chunk in self.html.split("}"):
+            brace = chunk.find("{")
+            if brace == -1:
+                continue
+            selector = chunk[:brace].strip()
+            if selector.startswith(".cve-desc"):
+                rules[selector] = chunk[brace + 1:]
+        self.assertIn(".cve-desc", rules)
+        self.assertIn("white-space: nowrap", rules[".cve-desc"])
+        self.assertIn("text-overflow: ellipsis", rules[".cve-desc"])
+
+    def test_empty_dataset_renders_placeholder(self):
+        block = cve_block(render_html(
+            cve_data={"cve_date": "2026-12-28", "updated": "x", "cves": {}}))
+        self.assertIn("no CVEs collected", block)
+        self.assertNotIn("<details", block)
+
+    def test_dataset_date_and_updated_shown(self):
+        self.assertIn("2026-12-28", self.block)
+        self.assertIn("2026-12-28 16:04:11+00:00", self.block)
+
+
+class TestCvePayload(unittest.TestCase):
+    def setUp(self):
+        self.block = cve_block(render_html())
+        match = re.search(
+            r'<script type="application/json" id="cve-data">(.*?)</script>',
+            self.block, re.DOTALL)
+        self.assertIsNotNone(match)
+        self.raw_text = match.group(1)
+        self.payload = json.loads(self.raw_text)
+
+    def test_payload_covers_every_cve_without_raw(self):
+        self.assertEqual(sorted(self.payload), sorted(SAMPLE["cves"]))
+        for record in self.payload.values():
+            self.assertNotIn("raw", record)
+        self.assertEqual(self.payload["CVE-2026-1001"]["cvss"]["score"], 9.8)
+
+    def test_payload_escaped_against_script_tag_injection(self):
+        self.assertNotIn("<", self.raw_text)
+        self.assertIn("\\u003c", self.raw_text)
+
+
+class TestCveDetailWidget(unittest.TestCase):
+    def setUp(self):
+        self.block = cve_block(render_html())
+
+    def test_shared_overlay_controller_used(self):
+        for marker in ('id="cve-detail-overlay"', 'id="cve-detail-panel"',
+                       'id="cve-detail-close"', 'id="cve-detail-btn"'):
+            self.assertIn(marker, self.block, marker)
+        self.assertIn('bwBindOverlay("cve-detail-btn", "cve-detail-overlay",'
+                      ' "cve-detail-close"', self.block)
+
+    def test_detail_sections_and_reference_links(self):
+        for label in ("GENERAL", "CVSS", "WEAKNESSES", "REFERENCES"):
+            self.assertIn(label, self.block, label)
+        self.assertIn('target="_blank"', self.block)
+        self.assertIn("noopener", self.block)
+
+    def test_row_click_opens_widget_from_embedded_json(self):
+        self.assertIn('getElementById("cve-data")', self.block)
+        self.assertIn('closest(".cve-row")', self.block)
+        self.assertIn('click()', self.block)  # routed through the sentinel
+
+
+class TestMissingCveDataRendersAsToday(unittest.TestCase):
+    def test_no_block_without_data(self):
+        html = render_html(cve_data=None)
+        self.assertNotIn("<!--CVE-BOX-->", html)
+        self.assertNotIn('id="cve-data"', html)
+        self.assertNotIn("cve-row", html)
+
+    def test_shell_identical_with_and_without_cve_data(self):
+        with tempfile.TemporaryDirectory(dir="/tmp",
+                                         prefix="cyber-news-cve-") as tmp:
+            tmp = Path(tmp)
+            for name, data in (("with.html", SAMPLE), ("without.html", None)):
+                path = tmp / name
+                path.write_text(render_html(cve_data=data), encoding="utf-8")
+                self.assertTrue(shell_check.shell_identical(path), name)
+
+
+class TestLoadCveData(unittest.TestCase):
+    def test_reads_the_real_fixture(self):
+        data = bot.load_cve_data(str(FIXTURE_PATH))
+        self.assertEqual(sorted(data["cves"]), sorted(SAMPLE["cves"]))
+
+    def test_missing_file_is_none_not_an_error(self):
+        self.assertIsNone(bot.load_cve_data("/nonexistent/cves.json"))
+
+    def test_malformed_json_raises_boterror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "cves.json"
+            bad.write_text("{ not json", encoding="utf-8")
+            with self.assertRaises(bot.BotError):
+                bot.load_cve_data(str(bad))
+
+    def test_non_object_payload_raises_boterror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "cves.json"
+            bad.write_text("[]", encoding="utf-8")
+            with self.assertRaises(bot.BotError):
+                bot.load_cve_data(str(bad))
+
+    def test_cli_malformed_cves_exits_2(self):
+        tmp = Path(tempfile.mkdtemp())
+        old_state = bot.STATE_PATH
+        bot.STATE_PATH = str(tmp / ".state.json")
+        self.addCleanup(setattr, bot, "STATE_PATH", old_state)
+        config = tmp / "config.yaml"
+        config.write_text('template: "cyberpunk-neon"\nmin_stories: 6\n',
+                          encoding="utf-8")
+        clusters_path = write_json(tmp, "clusters.json",
+                                   make_clusters([["a001"], ["a002"], ["a003"],
+                                                  ["a004"], ["a005"], ["a006"]]))
+        pool_path = write_json(tmp, "pool.json", make_pool())
+        bad = tmp / "cves.json"
+        bad.write_text("{ not json", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = bot.main(["--clusters", str(clusters_path),
+                             "--pool", str(pool_path),
+                             "--config", str(config),
+                             "--cves", str(bad), "--dry-run"], out_dir=tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("cves", err.getvalue())
+
+
+class TestFailedFeedStatus(unittest.TestCase):
+    def test_collector_labels_ok_failed_and_dash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pool_path = tmp / "pool.json"
+            pool_path.write_text(json.dumps({"articles": [
+                {"id": "a001", "source": "Outlet A"},
+                {"id": "a002", "source": "Outlet D"}]}), encoding="utf-8")
+            yaml_path = tmp / "sources.yaml"
+            yaml_path.write_text(
+                "sources:\n  news_sites:\n"
+                "    - name: Outlet A\n      url: https://a.example.com\n"
+                "      feed: https://a.example.com/rss\n"
+                "    - name: Outlet B\n      url: https://b.example.com\n"
+                "      feed: https://b.example.com/rss\n"
+                "    - name: Outlet C\n      url: https://c.example.com\n"
+                "      feed: https://c.example.com/rss\n"
+                "    - name: Outlet D\n      url: https://d.example.com\n"
+                "      feed: https://d.example.com/rss\n",
+                encoding="utf-8")
+            report_path = tmp / "gather_report.json"
+            report_path.write_text(json.dumps({"sources": [
+                {"name": "Outlet A", "status": "ok"},
+                {"name": "Outlet B", "status": "error"},
+                {"name": "Outlet C", "status": "weird"},
+                # Outlet D absent: articles present but no report entry
+            ]}), encoding="utf-8")
+            rows = bot.collect_sources_data(pool_path=str(pool_path),
+                                            sources_yaml_path=str(yaml_path),
+                                            gather_report_path=str(report_path))
+            # A: ok->OK, B: error->Failed, C: unknown->—,
+            # D: absent from the report (no gather entry) -> —
+            self.assertEqual([r["status"] for r in rows],
+                             ["OK", "Failed", "—", "—"])
+
+    def test_widget_js_class_map_matches_new_labels(self):
+        # the payload now carries display labels; the class map must follow
+        html = render_html()
+        self.assertIn('s.status === "OK" ? " sw-ok"', html)
+        self.assertIn('s.status === "Failed" ? " sw-error"', html)
+
+
+if __name__ == "__main__":
+    unittest.main()

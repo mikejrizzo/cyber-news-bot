@@ -12,6 +12,11 @@ PHASE C normalization (content that legitimately varies per build):
 - the header's <span id="generated-at" ...>…</span> element (attribute and
   text): the build instant, shown to each viewer in their own timezone.
 
+CVE-BOX additions (stripped before hashing, same reason as the widget block):
+- the CVE block, from the exact marker <!--CVE-BOX--> through
+  <!--/CVE-BOX--> (severity-grouped collapsible list, detail-widget markup
+  and the embedded per-run CVE JSON payload)
+
 CLI (always exits 0; the printed line is the gate, not the exit code):
     python3 src/shell_check.py <report.html>
         baseline: <hash>
@@ -28,6 +33,7 @@ import hashlib, re, sys
 
 DEFAULT_BASELINE = "tests/golden/final_verified_report.html"
 WIDGET_BLOCK_RE = re.compile(r"\n[ \t]*<!--BRIEFING-WIDGET-->.*?<!--/BRIEFING-WIDGET-->", re.DOTALL)
+CVE_BLOCK_RE = re.compile(r"\n[ \t]*<!--CVE-BOX-->.*?<!--/CVE-BOX-->", re.DOTALL)
 NAVBAR_BUTTON_MARKERS = ('id="past-reports-btn"', 'id="sources-list-btn"')
 GENERATED_AT_RE = re.compile(r'<span id="generated-at"[^>]*>.*?</span>', re.DOTALL)
 
@@ -35,6 +41,7 @@ def shell(path):
     with open(path, encoding="utf-8") as f:
         s = f.read()
     s = WIDGET_BLOCK_RE.sub("", s)
+    s = CVE_BLOCK_RE.sub("", s)
     s = GENERATED_AT_RE.sub("GENERATED_AT", s)
     s = "\n".join(line for line in s.splitlines()
                   if not any(marker in line for marker in NAVBAR_BUTTON_MARKERS))

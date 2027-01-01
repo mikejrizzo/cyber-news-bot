@@ -3,6 +3,7 @@
 
 CLI:
     python3 bot.py --clusters clusters.json --pool data/articles_pool.json
+                  [--cves data/cves.json]
                   [--dry-run] [--publish] [--date YYYY-MM-DD] [--publish-root PATH]
 
 The LLM synthesizer produces clusters.json with story objects that reference
@@ -169,6 +170,25 @@ def load_pool(path):
                     article.get("id", "?"), key))
         index[article["id"]] = article
     return index
+
+
+def load_cve_data(path):
+    """Read the CVE dataset (data/cves.json contract: {cve_date, updated,
+    cves: {...}}). A missing file is NOT an error: it returns None and the
+    page renders without the CVE box. Malformed JSON or a non-object payload
+    fails closed (BotError, exit 2) — a half-parsed dataset must never
+    render as an authoritative-looking empty box."""
+    if not os.path.exists(path):
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise BotError("cves file not readable: {} ({})".format(path, exc))
+    except ValueError as exc:
+        raise BotError("cves file is not valid JSON: {} ({})".format(path, exc))
+    if not isinstance(data, dict):
+        raise BotError("cves file must contain a JSON object: {}".format(path))
+    return data
 
 
 # ------------------------------------------------------------- validation
@@ -676,7 +696,7 @@ def existing_generated_at(stage_root, date_str):
 
 
 def build_page(template, resolved, config, date_str, stage_root, fresh_at,
-               sources_data):
+               sources_data, cve_data=None):
     """Render this run's page, picking the generated-at stamp content-aware.
 
     Same-day re-run semantics: when the freshly rendered page is identical
@@ -692,7 +712,7 @@ def build_page(template, resolved, config, date_str, stage_root, fresh_at,
     """
     def render(at):
         return template(resolved, config, date_str, generated_at=at,
-                        sources_data=sources_data)
+                        sources_data=sources_data, cve_data=cve_data)
 
     existing_at = existing_generated_at(stage_root, date_str)
     if existing_at is None:
@@ -732,6 +752,10 @@ def main(argv=None, out_dir=None):
                         help="clusters.json: [{headline, summary, source_ids}]")
     parser.add_argument("--pool", default=DEFAULT_POOL,
                         help="article pool JSON (default: data/articles_pool.json)")
+    parser.add_argument("--cves", default=str(DATA_DIR / "cves.json"),
+                        help="CVE dataset JSON for the CVE box (default: "
+                             "data/cves.json; a missing file renders the page "
+                             "without the box)")
     parser.add_argument("--config", default=CONFIG_PATH,
                         help="config.yaml path (default: project config)")
     parser.add_argument("--date", default=None,
@@ -761,6 +785,7 @@ def main(argv=None, out_dir=None):
         auto_publish = auto_publish_enabled(config)
         clusters = load_clusters(args.clusters)
         pool_index = load_pool(args.pool)
+        cve_data = load_cve_data(args.cves)
         template = get_template(config.get("template") or "cyberpunk-neon")
         resolved, errors = validate_and_resolve(clusters, pool_index)
         errors = errors + validate_importance(clusters)
@@ -810,7 +835,8 @@ def main(argv=None, out_dir=None):
     _run_at, html = build_page(
         template, resolved, config, date_str, stage_root,
         datetime.now(timezone.utc),
-        sources_data=collect_sources_data(pool_path=args.pool))
+        sources_data=collect_sources_data(pool_path=args.pool),
+        cve_data=cve_data)
     story_count = len(resolved)
     if args.publish:
         code, reasons = publish_to_github(html, date_str, publish_root,
