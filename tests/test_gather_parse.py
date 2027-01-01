@@ -1,5 +1,6 @@
 """Deliverable 6: gather.py parsing, dates, summaries, dedupe, window, KEV."""
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -205,13 +206,36 @@ class TestKev(unittest.TestCase):
 
 
 NVD_VULNS = [
-    {"cve": {"id": "CVE-2026-4321", "published": "2026-12-27T15:00:00.000",
-             "descriptions": [{"lang": "es", "value": "descripcion"},
-                              {"lang": "en", "value": "Buffer <b>overflow</b> in Acme Router"}]}},
+    {"cve": {
+        "id": "CVE-2026-4321",
+        "published": "2026-12-27T15:00:00.000",
+        "lastModified": "2026-12-28T06:30:00.000",
+        "vulnStatus": "Analyzed",
+        "sourceIdentifier": "psirt@acme.example",
+        "descriptions": [{"lang": "es", "value": "descripcion"},
+                         {"lang": "en", "value": "Buffer\n   <b>overflow</b> in\n   Acme Router"}],
+        "metrics": {"cvssMetricV31": [
+            {"primary": False, "cvssData": {"baseScore": 3.1, "baseSeverity": "low"}},
+            {"primary": True, "cvssData": {"baseScore": 7.5, "baseSeverity": "high"}}]},
+        "weaknesses": [{"description": [{"value": "CWE-787"}]},
+                       {"description": [{"value": "CWE-787"}, {"value": "None"}]},
+                       {"description": [{"value": "NVD-CWE-noinfo"}]}],
+        "references": [{"url": "https://acme.example/advisory"},
+                       {"url": "https://acme.example/advisory"},
+                       {"url": "https://nvd.example/CVE-2026-4321"}],
+    }},
     {"cve": {"id": "CVE-2026-0001", "published": "2026-12-20T00:00:00.000",
              "descriptions": [{"lang": "en", "value": "before the window"}]}},
     {"cve": {"id": "CVE-2026-9999", "published": "", "descriptions": []}},
 ]
+
+
+def vuln(cve_id, published="2026-12-28T09:00:00.000", **extra):
+    """Minimal well-formed NVD vulnerability for builder/merge tests."""
+    cve = {"id": cve_id, "published": published,
+           "descriptions": [{"lang": "en", "value": "{} bug".format(cve_id)}]}
+    cve.update(extra)
+    return {"cve": cve}
 
 
 class TestNvdApi(unittest.TestCase):
@@ -221,14 +245,6 @@ class TestNvdApi(unittest.TestCase):
         self.assertIn("pubStartDate=2026-12-27T12:00:00.000Z", url)
         self.assertIn("pubEndDate=2026-12-28T12:00:00.000Z", url)
         self.assertIn("resultsPerPage=2000", url)
-
-    def test_parse_window_and_english_description(self):
-        arts = gather.parse_nvd_api(NVD_VULNS, NOW, NOW - timedelta(hours=24))
-        self.assertEqual([a["title"] for a in arts], ["NVD: CVE-2026-4321"])
-        self.assertEqual(arts[0]["url"],
-                         "https://nvd.nist.gov/vuln/detail/CVE-2026-4321")
-        self.assertEqual(arts[0]["published"], "2026-12-27T15:00:00+00:00")
-        self.assertEqual(arts[0]["summary"], "Buffer overflow in Acme Router")
 
     def test_fetch_paginates_until_total(self):
         urls = []
@@ -273,6 +289,170 @@ class TestNvdApi(unittest.TestCase):
                          ["CVE-1", "CVE-2", "CVE-3"])
         self.assertEqual(len(urls), 2)
         self.assertIn("startRecord=2", urls[1])
+
+
+class TestCveRecords(unittest.TestCase):
+    """build_cve_records: the dataset row shape (window, description, cvss)."""
+
+    def build(self, vulns):
+        return gather.build_cve_records(vulns, NOW, NOW - timedelta(hours=24))
+
+    def test_window_and_record_shape(self):
+        records = self.build(NVD_VULNS)
+        self.assertEqual([r["id"] for r in records], ["CVE-2026-4321"])
+        rec = records[0]
+        # NVD's own date strings are kept verbatim, not reserialized.
+        self.assertEqual(rec["published"], "2026-12-27T15:00:00.000")
+        self.assertEqual(rec["last_modified"], "2026-12-28T06:30:00.000")
+        self.assertEqual(rec["status"], "Analyzed")
+        self.assertEqual(rec["source_identifier"], "psirt@acme.example")
+        self.assertEqual(rec["description"], "Buffer <b>overflow</b> in Acme Router")
+        self.assertEqual(rec["weaknesses"], ["CWE-787", "NVD-CWE-noinfo"])
+        self.assertEqual(rec["references"], ["https://acme.example/advisory",
+                                             "https://nvd.example/CVE-2026-4321"])
+        self.assertEqual(rec["cvss"], {"score": 7.5, "severity": "HIGH"})
+        self.assertIs(rec["raw"], NVD_VULNS[0]["cve"])
+
+    def test_description_uncapped_whitespace_collapsed(self):
+        # clean_text caps at SUMMARY_LIMIT; the dataset keeps the full text.
+        padding = "x" * (gather.SUMMARY_LIMIT + 100)
+        rec = self.build([vuln("CVE-2026-1111", descriptions=[
+            {"lang": "en", "value": padding + "\n\n  tail"}])])[0]
+        self.assertTrue(rec["description"].startswith(padding))
+        self.assertGreater(len(rec["description"]), gather.SUMMARY_LIMIT)
+        self.assertTrue(rec["description"].endswith("tail"))
+        self.assertNotIn("\n", rec["description"])
+
+    def test_english_variant_and_no_english(self):
+        recs = self.build([vuln("CVE-2026-2222", descriptions=[{"lang": "en-US",
+                                                                "value": "american english"}])])
+        self.assertEqual(recs[0]["description"], "american english")
+        # No English description at all: the record still lands, description empty.
+        recs = self.build([vuln("CVE-2026-2223", descriptions=[{"lang": "fr",
+                                                                "value": "aucune"}])])
+        self.assertEqual(recs[0]["description"], "")
+
+    def test_cvss_prefers_newest_scheme_and_primary(self):
+        rec = self.build([vuln("CVE-2026-3333", metrics={
+            "cvssMetricV31": [{"primary": True,
+                               "cvssData": {"baseScore": 9.0, "baseSeverity": "critical"}}],
+            "cvssMetricV40": [
+                {"primary": False, "cvssData": {"baseScore": 1.0, "baseSeverity": "low"}},
+                {"primary": True, "cvssData": {"baseScore": 6.5, "baseSeverity": "medium"}}],
+        })])[0]
+        self.assertEqual(rec["cvss"], {"score": 6.5, "severity": "MEDIUM"})
+
+    def test_cvss_falls_back_and_skips_empty_lists(self):
+        # V3.1 present but empty -> V3.0 wins; V3.0 non-empty wins over v2.
+        rec = self.build([vuln("CVE-2026-4444", metrics={
+            "cvssMetricV31": [],
+            "cvssMetricV30": [{"cvssData": {"baseScore": 4.0, "baseSeverity": "medium"}}],
+            "cvssMetricV2": [{"cvssData": {"baseScore": 9.9, "severity": "HIGH"}}],
+        })])[0]
+        self.assertEqual(rec["cvss"], {"score": 4.0, "severity": "MEDIUM"})
+        # v2 only: severity lives in `severity`, and no primary flag -> first entry.
+        rec = self.build([vuln("CVE-2026-5555", metrics={
+            "cvssMetricV2": [{"cvssData": {"baseScore": 5.0, "severity": "medium"}}]})])[0]
+        self.assertEqual(rec["cvss"], {"score": 5.0, "severity": "MEDIUM"})
+
+    def test_cvss_none_without_metrics(self):
+        self.assertIsNone(self.build([vuln("CVE-2026-6666")])[0]["cvss"])
+        self.assertIsNone(self.build([vuln("CVE-2026-6667",
+                                           metrics={"cvssMetricV31": []})])[0]["cvss"])
+
+    def test_window_edges_and_unparsable_dates(self):
+        # Inclusive on both ends; 1ms outside either edge drops the CVE.
+        edge = [{"cve": {"id": "CVE-2026-7001",
+                         "published": "2026-12-27T12:00:00.000Z", "descriptions": []}},
+                {"cve": {"id": "CVE-2026-7002",
+                         "published": "2026-12-28T12:00:00.000Z", "descriptions": []}},
+                {"cve": {"id": "CVE-2026-7003",
+                         "published": "2026-12-27T11:59:59.999Z", "descriptions": []}},
+                {"cve": {"id": "CVE-2026-7004",
+                         "published": "2026-12-28T12:00:00.001Z", "descriptions": []}},
+                {"cve": {"id": "CVE-2026-7005", "published": "not a date",
+                         "descriptions": []}}]
+        self.assertEqual([r["id"] for r in self.build(edge)],
+                         ["CVE-2026-7001", "CVE-2026-7002"])
+
+    def test_missing_id_or_bare_payloads_are_dropped(self):
+        self.assertEqual(self.build([{"cve": {"id": "  ", "published": "2026-12-28T09:00:00.000"}},
+                                     {"cve": {}}, {}, {"nonsense": 1}]), [])
+
+
+class TestCveStore(unittest.TestCase):
+    """merge_cves_file / load_cves / save_cves: the day-scoped store rules."""
+
+    def setUp(self):
+        self.start = NOW - timedelta(hours=24)
+        self.today = gather.local_date(NOW)
+        self.yesterday = gather.local_date(NOW - timedelta(days=1))
+
+    def records(self, *ids):
+        return self.build_records([vuln(cve_id) for cve_id in ids])
+
+    def build_records(self, vulns):
+        return gather.build_cve_records(vulns, NOW, self.start)
+
+    def payload(self, cve_date, records):
+        return {"cve_date": cve_date, "updated": "2026-12-28T00:00:00+00:00",
+                "cves": {r["id"]: r for r in records}}
+
+    def test_fresh_store_shape(self):
+        payload, written, deduped = gather.merge_cves_file(None, self.records("CVE-2026-1"), NOW)
+        self.assertEqual((written, deduped), (1, 0))
+        self.assertEqual(sorted(payload), ["cve_date", "cves", "updated"])
+        self.assertEqual(payload["cve_date"], self.today)
+        self.assertEqual(payload["updated"], gather.iso_utc(NOW))
+        self.assertEqual(list(payload["cves"]), ["CVE-2026-1"])
+
+    def test_same_day_keeps_existing_and_counts_dedupe(self):
+        old = self.records("CVE-2026-1")[0]
+        existing = self.payload(self.today, [old])
+        changed = dict(old, description="rescoring should not overwrite")
+        payload, written, deduped = gather.merge_cves_file(
+            existing, [changed] + self.records("CVE-2026-2"), NOW)
+        self.assertEqual((written, deduped), (1, 1))
+        # Existing bytes are untouched, and an already-seen id never wins.
+        self.assertEqual(payload["cves"]["CVE-2026-1"], old)
+        self.assertEqual(list(payload["cves"]), ["CVE-2026-1", "CVE-2026-2"])
+        self.assertEqual(payload["updated"], gather.iso_utc(NOW))
+
+    def test_new_day_starts_fresh(self):
+        existing = self.payload(self.yesterday, self.records("CVE-2026-1"))
+        payload, written, deduped = gather.merge_cves_file(
+            existing, self.records("CVE-2026-2"), NOW)
+        self.assertEqual((written, deduped), (1, 0))
+        self.assertEqual(payload["cve_date"], self.today)
+        self.assertEqual(list(payload["cves"]), ["CVE-2026-2"])
+
+    def test_rejects_malformed_existing_without_raising(self):
+        for bad in ({"cve_date": self.today}, {"cve_date": self.today, "cves": None},
+                    {"cve_date": self.today, "cves": []}, []):
+            payload, written, _ = gather.merge_cves_file(bad, self.records("CVE-2026-3"), NOW)
+            self.assertEqual(written, 1)
+            self.assertEqual(list(payload["cves"]), ["CVE-2026-3"])
+
+    def test_run_without_records_still_stamps_today(self):
+        payload, written, deduped = gather.merge_cves_file(None, [], NOW)
+        self.assertEqual((written, deduped), (0, 0))
+        self.assertEqual(payload, {"cve_date": self.today,
+                                   "updated": gather.iso_utc(NOW), "cves": {}})
+
+    def test_save_is_atomic_and_load_tolerates_garbage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cves.json"
+            payload = self.payload(self.today, self.records("CVE-2026-1"))
+            gather.save_cves(path, payload)
+            self.assertEqual(list(path.parent.glob("*.tmp")), [])
+            text = path.read_text(encoding="utf-8")
+            self.assertTrue(text.endswith("}\n"))  # indent=2 + trailing newline
+            self.assertEqual(gather.load_cves(path), payload)
+
+            for junk in ("", "not json", "[]", '{"cves": {}}', '{"cve_date": "x"}'):
+                path.write_text(junk, encoding="utf-8")
+                self.assertIsNone(gather.load_cves(path), junk)
+            self.assertIsNone(gather.load_cves(Path(tmp) / "missing.json"))
 
 
 class TestSourcesYamlParser(unittest.TestCase):

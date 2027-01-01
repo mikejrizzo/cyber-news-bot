@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """gather.py — feed aggregator (Deliverable 2). Stdlib only.
 
-Fetches every non-null feed in sources.yaml (ThreadPoolExecutor, 6 workers,
-25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON + NVD API 2.0 special cases,
-filters by the lookback window, dedupes normalized URLs, and writes
-data/articles_pool.json and data/gather_report.json, then updates
-data/seen_urls.json and records last_successful_run plus pool_date in
-data/.state.json (unless --keep-state, which reads state for
-dedupe/windowing but writes neither). Per-source errors are
-reported, never fatal (exit 0).
+Fetches every source in sources.yaml (ThreadPoolExecutor, 6 workers,
+25s timeout), parses RSS 2.0 / Atom / the CISA KEV JSON special cases, and
+routes the NVD source's CVE records to the day-scoped dataset
+data/cves.json instead of the pool. Articles are filtered by the lookback
+window and deduped by normalized URL into data/articles_pool.json and
+data/gather_report.json, then data/seen_urls.json is updated and
+last_successful_run plus pool_date recorded in data/.state.json (unless
+--keep-state, which reads state for dedupe/windowing but writes neither,
+CVE dataset included). A source with a missing/null feed is an error, not
+a skip. Per-source errors are reported, never fatal (exit 0).
 
 Same-day auto-append (no flag): a normal run that finds pool_date in
 .state.json equal to today's local date (and a parseable pool on disk)
@@ -56,10 +58,10 @@ SUMMARY_LIMIT = 300
 KEV_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
 KEV_FEED_MARKER = "known_exploited_vulnerabilities.json"
 # NVD publishes no official RSS; sources.yaml carries the bare API 2.0
-# endpoint and this marker dispatches it to fetch_nvd_api/parse_nvd_api.
+# endpoint and this marker dispatches it to fetch_nvd_api/build_cve_records,
+# whose records go to the day-scoped data/cves.json — never the pool.
 NVD_API_MARKER = "services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_PAGE_SIZE = 2000  # API 2.0 max results per request
-NVD_DETAIL_URL = "https://nvd.nist.gov/vuln/detail/{}"
 
 
 # ---------------------------------------------------------------- yaml parser
@@ -258,10 +260,34 @@ def _nvd_api_url(base_url, start_dt, now_dt):
         base_url, NVD_PAGE_SIZE, _nvd_stamp(start_dt), _nvd_stamp(now_dt))
 
 
-def parse_nvd_api(vulns, now_dt, start_dt):
-    """NVD API 2.0 special case: one article per CVE published inside
-    [start, now] (the query is windowed server-side; re-checked here)."""
-    articles = []
+CVSS_METRIC_KEYS = ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30",
+                    "cvssMetricV2")
+
+
+def _nvd_cvss(metrics):
+    """Best-available CVSS from an NVD metrics object: newest scheme first
+    (V4.0 > V3.1 > V3.0 > v2), preferring the primary entry inside a list;
+    the first non-empty list wins. None when the CVE has no metrics."""
+    for key in CVSS_METRIC_KEYS:
+        entries = [e for e in (metrics.get(key) or []) if isinstance(e, dict)]
+        if not entries:
+            continue
+        entry = next((e for e in entries if e.get("primary") is True),
+                     entries[0])
+        data = entry.get("cvssData") or {}
+        severity = data.get("baseSeverity") or data.get("severity") or ""
+        return {"score": data.get("baseScore"),
+                "severity": str(severity).upper()}
+    return None
+
+
+def build_cve_records(vulns, now_dt, start_dt):
+    """NVD API 2.0 special case: one record per CVE published inside
+    [start, now] (the query is windowed server-side; re-checked here).
+    Records feed the day-scoped data/cves.json store, never the article
+    pool; dates keep NVD's own format and `raw` carries the untouched
+    cve object. Descriptions are whitespace-collapsed but uncapped."""
+    records = []
     for vuln in vulns:
         cve = vuln.get("cve") or {}
         cve_id = (cve.get("id") or "").strip()
@@ -275,13 +301,78 @@ def parse_nvd_api(vulns, now_dt, start_dt):
             if item.get("lang", "").lower().startswith("en"):
                 desc = item.get("value", "")
                 break
-        articles.append({
-            "title": "NVD: {}".format(cve_id),
-            "url": NVD_DETAIL_URL.format(cve_id),
-            "published": iso_utc(published),
-            "summary": clean_text(desc),
+        weaknesses = []
+        for weakness in cve.get("weaknesses", []):
+            for d in weakness.get("description", []):
+                value = (d.get("value") or "").strip()
+                if value and value != "None" and value not in weaknesses:
+                    weaknesses.append(value)
+        references = []
+        for ref in cve.get("references", []):
+            url = (ref.get("url") or "").strip()
+            if url and url not in references:
+                references.append(url)
+        records.append({
+            "id": cve_id,
+            "published": cve.get("published", ""),
+            "last_modified": cve.get("lastModified", ""),
+            "status": cve.get("vulnStatus", ""),
+            "source_identifier": cve.get("sourceIdentifier", ""),
+            "description": re.sub(r"\s+", " ", desc).strip(),
+            "cvss": _nvd_cvss(cve.get("metrics") or {}),
+            "weaknesses": weaknesses,
+            "references": references,
+            "raw": cve,
         })
-    return articles
+    return records
+
+
+def load_cves(path):
+    """Return the CVE payload dict from a cves.json, or None when the file
+    is missing/unparseable/shaped-unexpectedly (the merge then starts
+    fresh)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or "cve_date" not in data
+            or not isinstance(data.get("cves"), dict)):
+        return None
+    return data
+
+
+def merge_cves_file(existing, new_records, now_dt):
+    """Day-scoped CVE merge (mirrors merge_pool semantics for records):
+    missing/unreadable existing payload or a different cve_date starts a
+    fresh store; same-day keeps existing records untouched — an id already
+    present is never overwritten and counts as deduped — and appends the
+    rest. `updated` is always the run time. Returns (payload, written,
+    deduped)."""
+    today = local_date(now_dt)
+    cves = {}
+    if isinstance(existing, dict) and existing.get("cve_date") == today:
+        cves.update(existing.get("cves") or {})
+    written = deduped = 0
+    for record in new_records:
+        cve_id = record.get("id")
+        if cve_id in cves:
+            deduped += 1
+            continue
+        cves[cve_id] = record
+        written += 1
+    return ({"cve_date": today, "updated": iso_utc(now_dt), "cves": cves},
+            written, deduped)
+
+
+def save_cves(path, payload):
+    """Atomically write the CVE store (tmp + os.replace, state.py style)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = "{}.tmp".format(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
 
 
 def fetch_nvd_api(base_url, start_dt, now_dt):
@@ -319,16 +410,18 @@ def fetch_feed(url):
 
 
 def fetch_source(name, feed_url, now_dt, start_dt):
-    """Fetch + parse one source. Returns (status, count, articles, error)."""
+    """Fetch + parse one source. Returns (status, count, articles, error).
+    For an NVD-marked feed the third slot carries CVE records, not
+    articles; the collect loop dispatches on the feed marker."""
     if not feed_url:
-        return "skipped", 0, [], None
+        return "error", 0, [], "no feed configured for source {}".format(name)
     if NVD_API_MARKER in feed_url:
         try:
             vulns = fetch_nvd_api(feed_url, start_dt, now_dt)
-            articles = parse_nvd_api(vulns, now_dt, start_dt)
+            records = build_cve_records(vulns, now_dt, start_dt)
         except Exception as exc:
             return "error", 0, [], _fetch_error(exc)
-        return "ok", len(articles), articles, None
+        return "ok", len(records), records, None
     try:
         raw = fetch_feed(feed_url)
     except Exception as exc:
@@ -552,7 +645,6 @@ class _Progress:
         self.done = 0
         self.ok = 0
         self.err = 0
-        self.skip = 0
         self._start = time.monotonic()
         self._last_name = "-"
         self._last_count = 0
@@ -571,17 +663,15 @@ class _Progress:
             self.ok += 1
         elif status == "error":
             self.err += 1
-        else:
-            self.skip += 1
         self._emit()
 
     def _emit(self):
         try:
             filled = int(self.done * self.BAR_WIDTH / self.total)
             bar = "█" * filled + "░" * (self.BAR_WIDTH - filled)
-            head = "[{}/{}] {} {}% ok={} err={} skip={}".format(
+            head = "[{}/{}] {} {}% ok={} err={}".format(
                 self.done, self.total, bar, int(round(self.done * 100 / self.total)),
-                self.ok, self.err, self.skip)
+                self.ok, self.err)
             if self.done == 0:
                 tail = "last=- eta=-"
             elif self.done < self.total:
@@ -678,9 +768,23 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
                 "phase=fetch".format(
                     name, status, src.get("feed"), count, elapsed_ms))
             if status == "error" and error:
-                logger.error(
-                    "source={} GET {} User-Agent: {} elapsed_ms={} | {}".format(
-                        name, src.get("feed"), USER_AGENT, elapsed_ms, error))
+                if src.get("feed"):
+                    logger.error(
+                        "source={} GET {} User-Agent: {} elapsed_ms={} | {}".format(
+                            name, src.get("feed"), USER_AGENT, elapsed_ms, error))
+                else:
+                    # No fetch was ever attempted: log the reason, not a GET.
+                    logger.error(
+                        "source={} no-feed elapsed_ms={} | {}".format(
+                            name, elapsed_ms, error))
+
+    # Day-scoped CVE dataset: NVD records never reach the pool. The file's
+    # own cve_date decides append-vs-fresh (mirroring pool_date for the
+    # pool); --force-full rebuilds it from scratch, --keep-state leaves the
+    # file untouched (the running store above still merges for counts).
+    cve_path = data_dir / "cves.json"
+    cve_store = None if force_full else load_cves(cve_path)
+    saw_cve_source = False
 
     # Per-source window + first-seen dedupe in source order: the same ordered
     # stream the old global dedupe saw, so kept/fresh are unchanged, while
@@ -690,8 +794,23 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     per_source = {}
     for src in sources:
         name = src.get("name")
+        feed = src.get("feed")
         status, count, articles, error, elapsed_ms = results.get(
             name, ("error", 0, [], "no result", 0))
+        if feed and NVD_API_MARKER in feed:
+            # CVE records: window-filtered at build time, id-merged here;
+            # no source annotation, no URL dedupe, never the pool.
+            saw_cve_source = True
+            cve_store, cve_written, cve_deduped = merge_cves_file(
+                cve_store, articles, now_dt)
+            per_source[name] = (status, count, cve_written, cve_deduped,
+                                error, elapsed_ms)
+            logger.info(
+                "source={} status={} feed={} fetched={} cves_written={} "
+                "cves_deduped={} elapsed_ms={} phase=collect".format(
+                    name, status, feed, count, cve_written, cve_deduped,
+                    elapsed_ms))
+            continue
         for article in articles:
             article["source"] = name
         windowed = filter_window(articles, start_dt)
@@ -725,6 +844,10 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
 
     data_dir.mkdir(parents=True, exist_ok=True)
     generated_at = iso_utc(now_dt)
+    if saw_cve_source and not keep_state:
+        # Atomic: the dataset is a deliverable other steps may read while a
+        # later run is merging (same reason state.py writes via os.replace).
+        save_cves(cve_path, cve_store)
     (data_dir / "articles_pool.json").write_text(
         json.dumps({"generated_at": generated_at, "articles": pool_articles},
                    indent=2) + "\n", encoding="utf-8")
@@ -742,9 +865,10 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         # Exploratory run: dedupe/windowing above still used the state, but
         # nothing is written back — pool URLs stay re-discoverable. Same-day
         # mode is skipped too, so the pool is a standalone delta, never a
-        # merge into the day's pool.
-        logger.info("STATE KEPT: seen_urls.json and .state.json left "
-                    "unchanged (--keep-state)")
+        # merge into the day's pool. The CVE dataset is left untouched for
+        # the same reason: an experiment must not grow the day's dataset.
+        logger.info("STATE KEPT: seen_urls.json, .state.json and cves.json "
+                    "left unchanged (--keep-state)")
     else:
         old_seen = [] if force_full else load_seen(seen_path)
         save_seen(seen_path, old_seen + list(fresh))
@@ -757,10 +881,10 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     statuses = [per_source[s.get("name")][0] for s in sources]
     elapsed_s = time.monotonic() - run_started
     logger.info(
-        "END pool={} ok={} err={} skip={} new={} elapsed_s={:.1f} pool_file={} "
+        "END pool={} ok={} err={} new={} elapsed_s={:.1f} pool_file={} "
         "report_file={}".format(
             len(pool_articles), statuses.count("ok"), statuses.count("error"),
-            statuses.count("skipped"), len(kept), elapsed_s,
+            len(kept), elapsed_s,
             data_dir / "articles_pool.json", data_dir / "gather_report.json"))
     logger.close()
 
@@ -778,7 +902,8 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     print(pool_line)
     if keep_state:
         print("NOTE: --keep-state: dedupe state left unchanged "
-              "(seen_urls.json, .state.json not written)", file=sys.stderr)
+              "(seen_urls.json, .state.json, cves.json not written)",
+              file=sys.stderr)
     return 0
 
 
@@ -788,12 +913,14 @@ def main(argv=None):
     parser.add_argument("--lookback-hours", type=int, default=None,
                         help="override the effective lookback window (hours)")
     parser.add_argument("--force-full", action="store_true",
-                        help="ignore state (full 72h window) and rebuild seen list")
+                        help="ignore state (full 72h window), rebuild the seen "
+                             "list, and rebuild cves.json from scratch")
     parser.add_argument("--keep-state", action="store_true",
                         help="read state for dedupe/windowing but leave "
-                             "seen_urls.json and .state.json untouched "
-                             "(exploratory runs; pool URLs stay re-discoverable, "
-                             "and the same-day pool append is skipped)")
+                             "seen_urls.json, .state.json and cves.json "
+                             "untouched (exploratory runs; pool URLs stay "
+                             "re-discoverable, and the same-day pool append "
+                             "is skipped)")
     parser.add_argument("--app-config", default=str(DEFAULT_APP_CONFIG),
                         help="app config path (logging settings)")
     parser.add_argument("--no-progress", action="store_true",

@@ -1,5 +1,7 @@
 """Same-day multi-run auto-append: pool merge with id stability, window
-clamp to local midnight, pool_date state, seen/keep-state policy.
+clamp to local midnight, pool_date state, seen/keep-state policy — plus the
+day-scoped CVE dataset (data/cves.json) the NVD API source writes into the
+same data_dir.
 
 Drives gather.run() with temp data_dir/state_path/seen_path/logs_dir, an
 injected now_dt and a monkeypatched gather.fetch_feed — no network, never
@@ -11,6 +13,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -142,6 +145,37 @@ class SameDayFixture(unittest.TestCase):
                         "last_run_pool_size": 1,
                         "pool_date": LOCAL_TODAY}, indent=2) + "\n",
             encoding="utf-8")
+
+    # --- CVE dataset plumbing ------------------------------------------------
+
+    def cves(self):
+        return json.loads((self.data / "cves.json").read_text(encoding="utf-8"))
+
+    def cve_path(self):
+        return self.data / "cves.json"
+
+    def add_nvd_source(self, vulns=()):
+        """Add the NVD API source to sources.yaml and stub fetch_nvd_api, so
+        run() routes CVE records to cves.json instead of the pool."""
+        self.nvd_vulns = list(vulns)
+        lines = self.src_yaml.read_text(encoding="utf-8").rstrip("\n").split("\n")
+        lines += ['    - name: "NVD CVEs"',
+                  '      url: "https://nvd.nist.gov/vuln/cve-list"',
+                  '      feed: "{}"'.format(gather.NVD_API_MARKER)]
+        self.src_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._old_nvd_fetch = gather.fetch_nvd_api
+        self.addCleanup(setattr, gather, "fetch_nvd_api", self._old_nvd_fetch)
+        gather.fetch_nvd_api = lambda url, start_dt, now_dt: list(self.nvd_vulns)
+
+
+def nvd_vuln(cve_id, published_dt):
+    """Minimal NVD API vulnerability entry in the published-dataset shape."""
+    return {"cve": {
+        "id": cve_id,
+        "published": iso(published_dt),
+        "lastModified": iso(published_dt),
+        "descriptions": [{"lang": "en", "value": "{} story".format(cve_id)}],
+    }}
 
 
 class TestSameDayAppend(SameDayFixture):
@@ -291,6 +325,109 @@ class TestFreshFallbacks(SameDayFixture):
                          state_bytes)
         self.assertEqual((self.data / "seen_urls.json").read_bytes(),
                          seen_bytes)
+
+
+class TestCveDataset(SameDayFixture):
+    """The NVD API source routes CVE records to data/cves.json in the same
+    data_dir as the pool — never into the pool, never through dedupe."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_nvd_source()
+
+    def nvd_row(self):
+        rows = [s for s in self.report()["sources"] if s["name"] == "NVD CVEs"]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_cves_never_reach_the_pool(self):
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=2)),
+                          nvd_vuln("CVE-2026-0001", NOW - timedelta(days=5))]
+        self.feed_items = [TODAY_A]
+        self.assertEqual(self.run_gather(), 0)
+        # pool holds only the article source's story, ids unaffected by CVEs.
+        self.assertEqual(self.pool_ids(), ["a001"])
+        self.assertEqual(self.pool_urls(), [TODAY_A[1]])
+        pool_text = (self.data / "articles_pool.json").read_text(encoding="utf-8")
+        self.assertNotIn("CVE-2026", pool_text)
+        store = self.cves()
+        self.assertEqual(store["cve_date"], LOCAL_TODAY)
+        self.assertEqual(store["updated"], iso(NOW))
+        # only the in-window CVE lands (fresh run: 72h lookback)
+        self.assertEqual(list(store["cves"]), ["CVE-2026-1000"])
+        row = self.nvd_row()
+        self.assertEqual((row["status"], row["count"], row["error"]),
+                         ("ok", 1, None))
+        self.assertIn("POOL: 1 articles from 1/2 sources", self.out.getvalue())
+        # the CVE source contributes to cves.json, never to the pool count
+        rows = [l for l in self.out.getvalue().splitlines()
+                if l.startswith("NVD CVEs")]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].split(), ["NVD", "CVEs", "ok", "1"])
+
+    def test_same_day_second_run_appends_and_keeps_existing(self):
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=5))]
+        self.assertEqual(self.run_gather(), 0)
+        first = self.cves()["cves"]["CVE-2026-1000"]
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=5)),
+                          nvd_vuln("CVE-2026-2000", NOW - timedelta(hours=1))]
+        self.assertEqual(self.run_gather(), 0)
+        store = self.cves()
+        self.assertEqual(sorted(store["cves"]), ["CVE-2026-1000", "CVE-2026-2000"])
+        self.assertEqual(store["cves"]["CVE-2026-1000"], first)  # untouched
+        self.assertEqual(store["cve_date"], LOCAL_TODAY)
+        # the pool's own ids stayed stable across both runs
+        self.assertEqual(self.report()["mode"], "same-day-append")
+
+    def test_store_from_another_day_starts_fresh(self):
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=2))]
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.cve_path().write_text(json.dumps(
+            {"cve_date": YESTERDAY, "updated": "2026-12-27T23:00:00+00:00",
+             "cves": {"CVE-2026-0001": {"id": "CVE-2026-0001"}}},
+            indent=2), encoding="utf-8")
+        self.assertEqual(self.run_gather(), 0)
+        store = self.cves()
+        self.assertEqual(store["cve_date"], LOCAL_TODAY)
+        self.assertEqual(list(store["cves"]), ["CVE-2026-1000"])
+
+    def test_keep_state_writes_nothing(self):
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=2))]
+        self.assertEqual(self.run_gather(keep_state=True), 0)
+        self.assertFalse(self.cve_path().exists())
+        # an existing store survives an exploratory run byte-for-byte
+        gather.save_cves(self.cve_path(), {"cve_date": LOCAL_TODAY,
+                                           "updated": "old", "cves": {}})
+        before = self.cve_path().read_bytes()
+        self.assertEqual(self.run_gather(keep_state=True), 0)
+        self.assertEqual(self.cve_path().read_bytes(), before)
+        self.assertIn("cves.json not written", self.err.getvalue())
+
+    def test_force_full_rebuilds_the_day_store(self):
+        self.nvd_vulns = [nvd_vuln("CVE-2026-1000", NOW - timedelta(hours=2))]
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.cve_path().write_text(json.dumps(
+            {"cve_date": LOCAL_TODAY, "updated": "earlier", "cves": {
+                "CVE-2026-0001": {"id": "CVE-2026-0001"}}}, indent=2),
+            encoding="utf-8")
+        self.assertEqual(self.run_gather(force_full=True), 0)
+        self.assertEqual(list(self.cves()["cves"]), ["CVE-2026-1000"])
+
+    def test_failed_cve_fetch_still_owns_the_day_store(self):
+        """A failed CVE fetch writes no records but still owns the day store
+        (fresh and empty), and the error surfaces in gather_report.json."""
+        def boom(url, start_dt, now_dt):
+            raise urllib.error.URLError("HTTP 504: Gateway Timeout")
+
+        gather.fetch_nvd_api = boom
+        self.assertEqual(self.run_gather(), 0)
+        row = self.nvd_row()
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["count"], 0)
+        self.assertIn("HTTP 504", row["error"])
+        store = self.cves()
+        self.assertEqual(store["cve_date"], LOCAL_TODAY)
+        self.assertEqual(store["cves"], {})
 
 
 class TestPoolHelpers(unittest.TestCase):

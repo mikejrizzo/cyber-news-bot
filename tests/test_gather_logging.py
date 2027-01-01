@@ -161,6 +161,8 @@ class RunFixture(unittest.TestCase):
         self.err = io.StringIO()
         self._old_fetch = gather.fetch_feed
         self.addCleanup(setattr, gather, "fetch_feed", self._old_fetch)
+        self._old_nvd = gather.fetch_nvd_api
+        self.addCleanup(setattr, gather, "fetch_nvd_api", self._old_nvd)
 
     def write_sources(self, entries):
         """entries: (name, feed_url_or_None) — None means feed: null."""
@@ -272,9 +274,10 @@ class TestRunLogging(RunFixture):
         self.assertRegex(ok_lines[0], r"elapsed_ms=\d+")
         end_lines = [l for l in lines if "INFO gather END" in l]
         self.assertEqual(len(end_lines), 1)
-        for needle in ("END pool=2", "ok=1", "err=0", "skip=0", "elapsed_s=",
+        for needle in ("END pool=2", "ok=1", "err=0", "elapsed_s=",
                        "pool_file=", "report_file="):
             self.assertIn(needle, end_lines[0])
+        self.assertNotIn("skip", end_lines[0])  # the skipped status is gone
         report = json.loads(
             (self.data / "gather_report.json").read_text(encoding="utf-8"))
         self.assertIn("elapsed_ms", report["sources"][0])
@@ -312,6 +315,72 @@ class TestRunLogging(RunFixture):
                 self.assertIn(needle, lines[i])
             self.assertNotIn("in_window=", lines[i])
 
+    def test_no_feed_source_logs_error_line_without_request(self):
+        """`feed: null` is a failure, not a skip: an ERROR line that carries no
+        GET/URL (nothing was requested) plus status=error in the report."""
+        self.write_sources([("Alpha", GOOD_URL), ("Quiet", None)])
+        self.write_app_config("logging: true\n")
+        calls = []
+
+        def spy(url):
+            calls.append(url)
+            return GOOD_RSS.encode("utf-8")
+
+        gather.fetch_feed = spy
+        self.assertEqual(self.run_gather(progress=False), 0)
+        error_lines = [l for l in self.log_lines() if "ERROR gather" in l]
+        self.assertEqual(len(error_lines), 1)
+        line = error_lines[0]
+        self.assertIn("source=Quiet no-feed elapsed_ms=", line)
+        self.assertIn("no feed configured for source Quiet", line)
+        self.assertNotIn("GET ", line)  # no request was ever made
+        self.assertEqual(calls, [GOOD_URL])
+        report = json.loads((self.data / "gather_report.json")
+                            .read_text(encoding="utf-8"))
+        quiet = [s for s in report["sources"] if s["name"] == "Quiet"][0]
+        self.assertEqual(quiet["status"], "error")
+        self.assertEqual(quiet["count"], 0)
+        self.assertTrue(quiet["error"].startswith("no feed configured"))
+        self.assertIsNone(quiet["feed"])
+        self.assertIn("END pool=2 ok=1 err=1",
+                      [l for l in self.log_lines()
+                       if "INFO gather END" in l][0])
+
+    def test_cve_source_logs_cve_counts_not_window_or_kept(self):
+        """The NVD API line reports the dataset's own counters and never the
+        article path's in_window=/kept= (its records skip that pipeline)."""
+        self.write_sources([("Alpha", GOOD_URL),
+                            ("NVD CVEs", gather.NVD_API_MARKER)])
+        self.write_app_config("logging: true\n")
+        self.install_fake_fetch({})
+        vulns = [{"cve": {
+            "id": "CVE-2026-1234",
+            "published": gather.iso_utc(NOW - timedelta(hours=3)),
+            "descriptions": [{"lang": "en", "value": "Router rce"}],
+            "metrics": {"cvssMetricV31": [{"primary": True, "cvssData": {
+                "baseScore": 9.8, "baseSeverity": "critical"}}]},
+        }}]
+        gather.fetch_nvd_api = lambda url, start_dt, now_dt: list(vulns)
+        self.assertEqual(self.run_gather(progress=False), 0)
+        lines = self.log_lines()
+        fetch = [l for l in lines if "phase=fetch" in l]
+        collect = [l for l in lines if "phase=collect" in l]
+        self.assertEqual((len(fetch), len(collect)), (2, 2))
+        nvd_collect = [l for l in collect if "source=NVD CVEs" in l]
+        self.assertEqual(len(nvd_collect), 1)
+        for needle in ("status=ok", "fetched=1", "cves_written=1",
+                       "cves_deduped=0", "elapsed_ms="):
+            self.assertIn(needle, nvd_collect[0])
+        self.assertNotIn("in_window=", nvd_collect[0])
+        self.assertNotIn("kept=", nvd_collect[0])
+        self.assertIn("END pool=2 ok=2 err=0",
+                      [l for l in lines if "INFO gather END" in l][0])
+        # the CVE went to the dataset, the article to the pool
+        store = json.loads((self.data / "cves.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(store["cves"]), ["CVE-2026-1234"])
+        self.assertEqual(store["cves"]["CVE-2026-1234"]["cvss"],
+                         {"score": 9.8, "severity": "CRITICAL"})
+
 
 class TestProgressOutput(RunFixture):
     """stderr gets the [n/total] progress lines; stdout keeps the legacy
@@ -322,7 +391,7 @@ class TestProgressOutput(RunFixture):
         self.write_sources([
             ("Alpha", GOOD_URL),           # ok
             ("Beta", ERR_URL),             # HTTPError
-            ("Delta", None),               # feed: null -> skipped
+            ("Delta", None),               # feed: null -> error (never skipped)
         ])
         self.write_app_config("logging: true\n")
         exc = urllib.error.HTTPError(ERR_URL, 403, "Forbidden", {},
@@ -335,16 +404,15 @@ class TestProgressOutput(RunFixture):
         # start line + one line per completed source, nothing else
         self.assertEqual(len(err_lines), 4)
         self.assertTrue(err_lines[0].startswith("[0/3]"))
-        self.assertIn("ok=0 err=0 skip=0", err_lines[0])
+        self.assertIn("ok=0 err=0", err_lines[0])
         self.assertTrue(err_lines[0].endswith("last=- eta=-"))
         for l in err_lines:
             self.assertIn("ok=", l)
             self.assertIn("err=", l)
-            self.assertIn("skip=", l)
             self.assertIn("last=", l)
         final = err_lines[3]
         self.assertTrue(final.startswith("[3/3]"))
-        self.assertIn("ok=1 err=1 skip=1", final)
+        self.assertIn("ok=1 err=2", final)  # Delta's null feed is an error
         self.assertIn("done in", final)
         self.assertIn("eta=", err_lines[1])
         # never \r-overwritten, every line newline-terminated
@@ -352,9 +420,11 @@ class TestProgressOutput(RunFixture):
         self.assertTrue(self.err.getvalue().endswith("\n"))
 
         out = self.out.getvalue()
-        for needle in ("Alpha", "ok", "Beta", "error", "Delta", "skipped",
+        for needle in ("Alpha", "ok", "Beta", "error", "Delta",
+                       "no feed configured for source Delta",
                        "POOL: 2 articles from 1/3 sources"):
             self.assertIn(needle, out)
+        self.assertNotIn("skip", out)  # the skipped status is gone
         # progress must not leak into stdout
         self.assertNotIn("[0/3]", out)
         self.assertNotIn("done in", out)
