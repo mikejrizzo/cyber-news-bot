@@ -418,37 +418,46 @@ CVE_SEVERITY_COLORS = {
     "UNRATED": "#888",
 }
 
+# NOTE: this CSS is substituted into the page via str.format(css=...), so it
+# MUST use SINGLE braces — replacement values are never re-processed by
+# format(), and doubled braces would leak "{{"/"}}" into the page verbatim.
 CVE_BOX_CSS = """
-        /* D: CVE box (block-local rules; overlay chrome is in OVERLAY_CSS) */
-        .cve-box {{ border: 1px solid #222; border-left: 4px solid #00B2FF; background: rgba(26,26,26,0.6); padding: 16px 20px; margin-top: 20px; }}
-        .cve-box-title {{ font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }}
-        .cve-box-meta {{ font-size: 0.75rem; color: #888; margin-top: 4px; }}
-        .cve-group {{ border-top: 1px solid #161616; }}
-        .cve-group summary {{ cursor: pointer; font-family: 'Orbitron', sans-serif; font-size: 0.7rem; letter-spacing: 1px; text-transform: uppercase; padding: 8px 0; color: #ccc; list-style: none; }}
-        .cve-group summary::-webkit-details-marker {{ display: none; }}
-        .cve-group summary::before {{ content: '\\25B8 '; color: #00B2FF; }}
-        .cve-group[open] summary::before {{ content: '\\25BE '; }}
-        .cve-row {{ display: grid; grid-template-columns: auto 52px 1fr; gap: 10px; align-items: baseline; padding: 5px 6px; cursor: pointer; border: 1px solid transparent; }}
-        .cve-row:hover {{ border-color: rgba(0,178,255,0.4); background: rgba(0,178,255,0.05); }}
-        .cve-id {{ font-family: 'Orbitron', sans-serif; font-size: 0.75rem; color: #fff; white-space: nowrap; }}
-        .cve-score {{ font-family: 'Orbitron', sans-serif; font-size: 0.7rem; text-align: center; padding: 1px 6px; border: 1px solid currentColor; }}
-        .cve-desc {{ color: #ccc; font-size: 0.9rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-        .cve-empty {{ color: #888; font-size: 0.9rem; padding: 8px 0 4px 0; }}
-        .cve-detail-trigger {{ display: none; }}
-        #cve-detail-panel {{ width: 640px; }}
-        .cve-detail-label {{ font-family: 'Orbitron', sans-serif; font-size: 0.6rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 1px; margin: 12px 0 2px 0; }}
-        .cve-kv {{ display: grid; grid-template-columns: 130px 1fr; gap: 8px; font-size: 0.85rem; border-bottom: 1px solid #161616; padding: 4px 0; }}
-        .cve-kv span:first-child {{ color: #888; text-transform: uppercase; font-size: 0.7rem; }}
-        .cve-kv a {{ color: #FF5E00; text-decoration: none; overflow-wrap: anywhere; }}
+        /* D: CVE box (block-local rules; overlay chrome is in OVERLAY_CSS).
+           .cve-box mirrors the intel-feed story-card chrome (border #333,
+           orange left accent, rgba(26,26,26,0.8) fill, orange Orbitron
+           heading) so the box reads as one more card in the feed. */
+        .cve-box { border: 1px solid #333; border-left: 4px solid #FF5E00; background: rgba(26,26,26,0.8); padding: 20px; margin-top: 20px; }
+        .cve-box-title { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #FF5E00; text-transform: uppercase; letter-spacing: 2px; }
+        .cve-box-meta { font-size: 0.75rem; color: #888; margin-top: 4px; }
+        .cve-group { border-top: 1px solid #161616; }
+        .cve-group summary { cursor: pointer; font-family: 'Orbitron', sans-serif; font-size: 0.7rem; letter-spacing: 1px; text-transform: uppercase; padding: 8px 0; color: #ccc; list-style: none; }
+        .cve-group summary::-webkit-details-marker { display: none; }
+        .cve-group summary::before { content: '\\25B8 '; color: #00B2FF; }
+        .cve-group[open] summary::before { content: '\\25BE '; }
+        .cve-list { list-style: disc; padding-left: 24px; margin: 4px 0 10px 0; }
+        .cve-item { cursor: pointer; padding: 4px 6px; margin: 0 0 6px 0; border: 1px solid transparent; }
+        .cve-item:hover { border-color: rgba(0,178,255,0.4); background: rgba(0,178,255,0.05); }
+        .cve-item > ul { list-style: circle; padding-left: 24px; margin: 2px 0 0 0; }
+        .cve-id { font-family: 'Orbitron', sans-serif; font-size: 0.75rem; color: #fff; white-space: nowrap; }
+        .cve-score { font-family: 'Orbitron', sans-serif; font-size: 0.7rem; text-align: center; padding: 1px 6px; border: 1px solid currentColor; }
+        .cve-desc { color: #ccc; font-size: 0.9rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .cve-empty { color: #888; font-size: 0.9rem; padding: 8px 0 4px 0; }
+        #cve-detail-panel { width: 640px; }
+        .cve-detail-label { font-family: 'Orbitron', sans-serif; font-size: 0.6rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 1px; margin: 12px 0 2px 0; }
+        .cve-table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+        .cve-table th, .cve-table td { border: 1px solid #222; padding: 4px 8px; text-align: left; vertical-align: top; }
+        .cve-table th { color: #888; text-transform: uppercase; font-size: 0.7rem; font-family: 'Orbitron', sans-serif; white-space: nowrap; }
+        .cve-table td { overflow-wrap: anywhere; }
+        .cve-table a { color: #FF5E00; text-decoration: none; }
 """
 
-# Detail panel: shared chrome classes/ids (see OVERLAY_CSS) + a hidden
-# sentinel button so the row-click handler opens the panel through the same
-# bwBindOverlay controller as the navbar widgets (click() works while the
-# button is display:none; the overlay covers the page, so a row can only be
-# clicked while the panel is closed and the toggle semantics stay sane).
-CVE_DETAIL_HTML = """    <button id="cve-detail-btn" type="button" class="cve-detail-trigger" aria-hidden="true" tabindex="-1"></button>
-    <div id="cve-detail-overlay">
+# Detail panel: shared chrome ids are styled by OVERLAY_CSS. There is
+# intentionally no hidden sentinel button: the .cve-item rows are the trigger
+# and CVE_BOX_JS toggles this overlay's "open" class itself — window
+# .bwBindOverlay is defined in a later bottom-of-page script and would be a
+# ReferenceError from this in-body script, and a button that opens a toggle
+# controller is a no-op once the overlay already covers the page.
+CVE_DETAIL_HTML = """    <div id="cve-detail-overlay">
         <div id="cve-detail-panel">
             <div class="bw-titlebar"><span id="cve-detail-title">CVE Detail</span><button id="cve-detail-close" type="button">&#10005;</button></div>
             <div class="cve-detail-label">GENERAL</div>
@@ -475,56 +484,73 @@ CVE_BOX_JS = r"""
         return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
             .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
-    function kv(label, valueHtml) {
-        return '<div class="cve-kv"><span>' + esc(label) + "</span><span>" + valueHtml + "</span></div>";
+    function tr(label, valueHtml) {
+        return "<tr><th>" + esc(label) + "</th><td>" + valueHtml + "</td></tr>";
+    }
+    function table(rowsHtml) {
+        return '<table class="cve-table"><tbody>' + rowsHtml + "</tbody></table>";
     }
     function show(v) {
         return (v === undefined || v === null || v === "") ? "&mdash;" : esc(v);
     }
 
-    // fill() renders one record from the embedded payload into the panel.
+    // fill() renders one record from the embedded payload into the panel:
+    // one <table class="cve-table"> per section (labels as <th>).
     function fill(cid, record) {
         document.getElementById("cve-detail-title").textContent = cid;
         var cvss = record.cvss || {};
-        document.getElementById("cve-detail-general").innerHTML =
-            kv("CVE ID", esc(cid)) +
-            kv("Status", show(record.status)) +
-            kv("Published", show(record.published)) +
-            kv("Last Modified", show(record.last_modified)) +
-            kv("Source", show(record.source_identifier)) +
-            kv("Description", show(record.description));
-        document.getElementById("cve-detail-cvss").innerHTML =
-            kv("Version", show(cvss.version)) +
-            kv("Score", show(cvss.score)) +
-            kv("Severity", show(cvss.severity)) +
-            kv("Vector", show(cvss.vector));
+        document.getElementById("cve-detail-general").innerHTML = table(
+            tr("CVE ID", esc(cid)) +
+            tr("Status", show(record.status)) +
+            tr("Published", show(record.published)) +
+            tr("Last Modified", show(record.last_modified)) +
+            tr("Source", show(record.source_identifier)) +
+            tr("Description", show(record.description)));
+        document.getElementById("cve-detail-cvss").innerHTML = table(
+            tr("Version", show(cvss.version)) +
+            tr("Score", show(cvss.score)) +
+            tr("Severity", show(cvss.severity)) +
+            tr("Vector", show(cvss.vector)));
         var weak = record.weaknesses || [];
         document.getElementById("cve-detail-weaknesses").innerHTML =
-            weak.length ? kv("CWE", weak.map(esc).join(", ")) : kv("CWE", "&mdash;");
+            table(tr("CWE", weak.length ? weak.map(esc).join(", ") : "&mdash;"));
         var refs = record.references || [];
         if (!refs.length) {
-            document.getElementById("cve-detail-references").innerHTML = kv("URL", "&mdash;");
+            document.getElementById("cve-detail-references").innerHTML = table(tr("URL", "&mdash;"));
         } else {
             var htmlOut = "";
             refs.forEach(function (u) {
-                htmlOut += kv("URL", '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + esc(u) + "</a>");
+                htmlOut += tr("URL", '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + esc(u) + "</a>");
             });
-            document.getElementById("cve-detail-references").innerHTML = htmlOut;
+            document.getElementById("cve-detail-references").innerHTML = table(htmlOut);
         }
     }
 
+    // Self-contained overlay controller: this script runs inside <body>,
+    // before the bottom-of-page script defines the shared overlay binder, so
+    // it toggles the shared "open" class itself. The overlay covers the page
+    // while open, so a row click can only arrive while it is closed.
+    var overlay = document.getElementById("cve-detail-overlay");
+    function openPanel() { overlay.classList.add("open"); }
+    function closePanel() { overlay.classList.remove("open"); }
+
     document.addEventListener("click", function (e) {
-        if (!detail || !e.target || !e.target.closest) { return; }
-        var row = e.target.closest(".cve-row");
+        if (!e.target || !e.target.closest) { return; }
+        if (e.target.closest("#cve-detail-close")) { closePanel(); return; }
+        if (e.target.id === "cve-detail-overlay") { closePanel(); return; }
+        if (!detail) { return; }
+        var row = e.target.closest(".cve-item");
         if (!row) { return; }
         var cid = row.getAttribute("data-cve");
         var record = detail[cid];
         if (!record) { return; }
         fill(cid, record);
-        document.getElementById("cve-detail-btn").click();
+        openPanel();
     });
 
-    window.bwBindOverlay("cve-detail-btn", "cve-detail-overlay", "cve-detail-close");
+    document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") { closePanel(); }
+    });
 })();
 """
 
@@ -577,22 +603,24 @@ def build_cve_block(cve_data):
             else:
                 rows.sort(key=lambda cr: (-(_cve_score(cr[1]) or -1.0), cr[0]))
             color = CVE_SEVERITY_COLORS[sev]
-            rows_html = ""
+            items_html = ""
             for cid, record in rows:
                 score = _cve_score(record)
                 description = record.get("description")
                 description = html.escape(str(description)) if description is not None else ""
-                rows_html += (
-                    '<div class="cve-row" data-cve="{cid}" title="{desc}">'
-                    '<span class="cve-id">{cid}</span>'
+                if not description:
+                    description = "(no description provided)"
+                items_html += (
+                    '<li class="cve-item" data-cve="{cid}" title="{desc}">'
+                    '<span class="cve-id">{cid}</span> '
                     '<span class="cve-score" style="color: {color};">{score}</span>'
-                    '<span class="cve-desc">{desc}</span>'
-                    "</div>").format(cid=html.escape(cid), desc=description,
-                                     color=color, score=str(score) if score is not None else "&mdash;")
+                    '<ul><li class="cve-desc">{desc}</li></ul>'
+                    "</li>").format(cid=html.escape(cid), desc=description,
+                                    color=color, score=str(score) if score is not None else "&mdash;")
             body += ('<details class="cve-group"><summary>'
                      '<span style="color: {color};">{sev} ({count})</span>'
-                     "</summary>{rows}</details>").format(
-                         color=color, sev=sev, count=len(rows), rows=rows_html)
+                     '</summary><ul class="cve-list">{items}</ul></details>').format(
+                         color=color, sev=sev, count=len(rows), items=items_html)
     else:
         body = '<div class="cve-empty">no CVEs collected for this cycle</div>'
 
@@ -601,8 +629,8 @@ def build_cve_block(cve_data):
     updated = html.escape(str(cve_data.get("updated") or "unknown"))
     return """    <!--CVE-BOX-->
     <section class="cve-box" aria-label="CVE intelligence">
-        <div class="cve-box-title">CVE Intelligence</div>
-        <div class="cve-box-meta">Dataset {dataset_date} · updated {updated} · click a row for details</div>
+        <div class="cve-box-title">Newly Published CVEs</div>
+        <div class="cve-box-meta">Dataset {dataset_date} · updated {updated} · click a CVE for details</div>
         {body}
     </section>
 {detail}

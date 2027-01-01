@@ -95,7 +95,12 @@ class TestCveSectionRendering(unittest.TestCase):
         self.assertIn(">10.0<", self.block)
         self.assertIn("&lt;parser&gt; &amp; renderer", self.block)
         self.assertNotIn("<parser>", self.block)  # never injected raw
-        self.assertEqual(self.block.count('class="cve-row"'), 7)
+        self.assertEqual(self.block.count('class="cve-item"'), 7)
+        # bullets, not grid rows: each li.cve-item carries data-cve and the
+        # description as a nested bullet (the li itself is the click target)
+        self.assertIn('<li class="cve-item" data-cve="CVE-2026-1001"', self.block)
+        self.assertIn('<ul><li class="cve-desc">', self.block)
+        self.assertNotIn('class="cve-row"', self.block)
 
     def test_descriptions_never_wrap(self):
         rules = {}
@@ -119,6 +124,36 @@ class TestCveSectionRendering(unittest.TestCase):
     def test_dataset_date_and_updated_shown(self):
         self.assertIn("2026-12-28", self.block)
         self.assertIn("2026-12-28 16:04:11+00:00", self.block)
+
+    def test_title_is_newly_published_cves(self):
+        self.assertIn(">Newly Published CVEs<", self.block)
+        self.assertNotIn(">CVE Intelligence<", self.block)
+        # the meta line keeps date + updated and the (reworded) click hint
+        self.assertIn("\u00b7 click a CVE for details", self.block)
+
+    def test_css_block_has_no_doubled_braces(self):
+        # the CSS is substituted via str.format(css=...): doubled braces would
+        # leak "{{"/"}}" verbatim and the browser would drop every .cve-* rule
+        style = re.search(r"<style>(.*?)</style>", self.block, re.DOTALL).group(1)
+        self.assertNotIn("{{", style)
+        self.assertNotIn("}}", style)
+        self.assertNotIn("{{", self.block)  # payload may nest "}}" (JSON), not "{{"
+
+    def test_card_chrome_mirrors_story_cards(self):
+        # single-brace .cve-box rule survives into the rendered page, styled
+        # like the intel-feed story cards
+        self.assertIn(".cve-box {", self.html)
+        self.assertIn(".cve-box { border: 1px solid #333;"
+                      " border-left: 4px solid #FF5E00;"
+                      " background: rgba(26,26,26,0.8);", self.html)
+
+    def test_missing_description_falls_back_to_placeholder(self):
+        data = {"cve_date": "2026-12-28", "updated": "x", "cves": {
+            "CVE-2026-9999": {"id": "CVE-2026-9999", "description": "",
+                              "cvss": None, "references": [], "weaknesses": []}}}
+        block = cve_block(render_html(cve_data=data))
+        self.assertIn("(no description provided)", block)
+        self.assertIn('data-cve="CVE-2026-9999"', block)
 
 
 class TestCvePayload(unittest.TestCase):
@@ -146,23 +181,32 @@ class TestCveDetailWidget(unittest.TestCase):
     def setUp(self):
         self.block = cve_block(render_html())
 
-    def test_shared_overlay_controller_used(self):
+    def test_self_contained_overlay_controller(self):
+        # overlay chrome markup is present, but there is NO trigger button:
+        # the row click handler opens the panel by toggling the "open" class.
         for marker in ('id="cve-detail-overlay"', 'id="cve-detail-panel"',
-                       'id="cve-detail-close"', 'id="cve-detail-btn"'):
+                       'id="cve-detail-close"'):
             self.assertIn(marker, self.block, marker)
-        self.assertIn('bwBindOverlay("cve-detail-btn", "cve-detail-overlay",'
-                      ' "cve-detail-close"', self.block)
+        self.assertNotIn('id="cve-detail-btn"', self.block)
+        self.assertNotIn("bwBindOverlay", self.block)
+        self.assertIn('classList.add("open")', self.block)
+        self.assertIn('classList.remove("open")', self.block)
 
-    def test_detail_sections_and_reference_links(self):
+    def test_detail_sections_are_tables_with_reference_links(self):
         for label in ("GENERAL", "CVSS", "WEAKNESSES", "REFERENCES"):
             self.assertIn(label, self.block, label)
         self.assertIn('target="_blank"', self.block)
         self.assertIn("noopener", self.block)
+        # the detail values are rendered as cve-table rows, not cve-kv divs
+        self.assertIn('class="cve-table"', self.block)
+        self.assertIn("<tbody>", self.block)
+        self.assertNotIn("cve-kv", self.block)
 
     def test_row_click_opens_widget_from_embedded_json(self):
         self.assertIn('getElementById("cve-data")', self.block)
-        self.assertIn('closest(".cve-row")', self.block)
-        self.assertIn('click()', self.block)  # routed through the sentinel
+        self.assertIn('closest(".cve-item")', self.block)
+        # opening no longer routes through a hidden button's click()
+        self.assertNotIn(".click()", self.block)
 
 
 class TestMissingCveDataRendersAsToday(unittest.TestCase):
@@ -170,7 +214,8 @@ class TestMissingCveDataRendersAsToday(unittest.TestCase):
         html = render_html(cve_data=None)
         self.assertNotIn("<!--CVE-BOX-->", html)
         self.assertNotIn('id="cve-data"', html)
-        self.assertNotIn("cve-row", html)
+        self.assertNotIn("cve-item", html)
+        self.assertNotIn("cve-box", html)
 
     def test_shell_identical_with_and_without_cve_data(self):
         with tempfile.TemporaryDirectory(dir="/tmp",
