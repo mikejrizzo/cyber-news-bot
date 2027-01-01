@@ -204,9 +204,9 @@ Scope the profile like the reference deployment: `enabled_toolsets: [terminal, f
 |------|------|
 | `config.example.yaml` | Committed template. Copy to `config.yaml` on first run (`cp config.example.yaml config.yaml`). |
 | `config.yaml` | **Local-only (gitignored, never committed).** `schedule`, `template` (`cyberpunk-neon`), `min_stories` (default 6), `publish_repo` (local GitHub Pages clone path; `~` expands; overridden by `CYBER_NEWS_PUBLISH_REPO`, then `--publish-root`), `auto_publish` (default true; false ⇒ `--publish` stages validated content and stops — human commits and pushes), `logging` (true/false), `log_retention_days` (default 7). **Sources do NOT live here.** |
-| `sources.yaml` | The single source list: `name`/`url`/`feed` per outlet, each feed live-verified; `feed: null` = known-no-feed, skipped gracefully. `gather.py` is its only consumer. |
+| `sources.yaml` | The single source list: `name`/`url`/`feed` per outlet, each feed live-verified. Every source MUST carry a working feed — a missing or unfetchable feed is a run FAILURE (logged `ERROR`, shown as `Failed` in the sources widget); there is no `null`/skip path. `gather.py` is its only consumer. |
 | `data/clusters_YYYY-MM-DD.json` | Agent-authored day file: `headline`, grounded 1–3 sentence `summary`, `source_ids` (pool ids only), `importance`, `importance_rationale`. |
-| `data/` | Runtime artifacts (gitignored): article pool, feed-health report, dedup state, gather window + `pool_date` (`.state.json`, drives same-day auto-append), day clusters. |
+| `data/` | Runtime artifacts (gitignored): article pool, feed-health report, dedup state, gather window + `pool_date` (`.state.json`, drives same-day auto-append), day clusters, and `data/cves.json` — the day-scoped CVE dataset (id-keyed raw CVE records from CVE-native sources; same-day appends never overwrite an existing id, `--force-full` rebuilds, `--keep-state` writes nothing). |
 | `logs/` | Runtime logs (gitignored): one append-only file per local day, `logs/YYYY-MM-DD.log`. |
 
 ## Logging
@@ -220,7 +220,8 @@ running the pipeline twice the same day appends to the same file. Lines are
 … INFO gather source=Security Affairs status=ok feed=https://… fetched=10 elapsed_ms=50612 phase=fetch
 … ERROR gather source=Example status=error feed=https://… GET https://… User-Agent: … elapsed_ms=812 | HTTPError: 403 Forbidden | body: <html>…(+1204 bytes)
 … INFO gather source=Security Affairs status=ok feed=https://… fetched=10 in_window=4 kept=3 elapsed_ms=50612 phase=collect
-… INFO gather END pool=212 ok=26 err=1 skip=4 new=31 elapsed_s=184.2 pool_file=… report_file=…
+… INFO gather source=NVD status=ok feed=https://… fetched=367 cves_written=289 cves_deduped=78 elapsed_ms=21340 phase=collect
+… INFO gather END pool=212 ok=26 err=1 new=31 elapsed_s=184.2 pool_file=… report_file=…
 ```
 
 `phase=fetch` is written the moment a source finishes (so a slow or hung feed
@@ -234,7 +235,7 @@ turns it off completely (no `logs/` directory is created).
 `data/gather_report.json` still carries per-source health, now with `elapsed_ms`.
 
 Progress goes to **stderr**, one newline-terminated line per finished source
-(`[12/31] ███████░░░░ 39% ok=11 err=0 skip=0 last=WIRED (20 arts, 8.4s) eta=19s`)
+(`[12/31] ███████░░░░ 39% ok=11 err=0 last=WIRED (20 arts, 8.4s) eta=19s`)
 plus a final `[31/31] … done in 184.2s` — safe to stream and grep from an
 orchestrator, and `--no-progress` silences it. stdout is unchanged (per-source
 table + `POOL: N articles from X/Y sources`).

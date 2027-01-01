@@ -1,5 +1,6 @@
-# Feed URLs verified live 2026-12-28 (fetch + XML parse + item counts confirmed).
-# feed: null = source kept per PRD but has no usable public RSS/Atom feed (verified dead).
+# Feed URLs verified live (fetch + parse + item counts; probe: skills/cyber-news-bot/scripts/feed_probe.py).
+# Every source MUST carry a feed: a missing or dead feed FAILS the run (logged
+# error, rendered "Failed" in the sources widget) — there is no skip path.
 sources:
   news_sites:
     - name: "BleepingComputer"
