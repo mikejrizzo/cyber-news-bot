@@ -41,6 +41,12 @@ class TestState(unittest.TestCase):
         state.save_state(self.path, {"last_run_pool_size": 5, "extra": "keep"})
         self.assertEqual(state.load_state(self.path), {"last_run_pool_size": 5, "extra": "keep"})
 
+    def test_save_creates_missing_parent_dir(self):
+        # A fresh clone has no data/ dir; bot.py's state write must not crash.
+        nested = Path(self._tmp.name) / "data" / ".state.json"
+        state.save_state(nested, {"last_run_stories": 3})
+        self.assertEqual(state.load_state(nested), {"last_run_stories": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

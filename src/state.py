@@ -37,6 +37,11 @@ def save_state(path, state):
     for key, value in state.items():
         payload.setdefault(key, value)
     tmp = "{}.tmp".format(path)
+    parent = os.path.dirname(str(path))
+    if parent:
+        # The data/ dir is gitignored, so a fresh clone has none until
+        # gather.py runs; bot.py's end-of-run state write must not crash there.
+        os.makedirs(parent, exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, sort_keys=True)
         f.write("\n")
