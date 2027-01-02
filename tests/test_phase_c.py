@@ -18,6 +18,7 @@ sys.path.insert(0, str(_HERE.parent / "src"))
 sys.path.insert(0, str(_HERE))
 
 import bot
+import page_shell
 from test_bot_validate import make_clusters, make_pool
 
 REPO_ROOT = _HERE.parent
@@ -236,6 +237,61 @@ class TestPastReportsSameTab(unittest.TestCase):
     def test_story_source_links_open_a_new_tab(self):
         # one link per resolved source in the 6-story fixture
         self.assertEqual(self.html.count('target="_blank"'), 6)
+
+
+class TestOverlayChromeMobileSafe(unittest.TestCase):
+    """references/responsive-verification.md "Overlay chrome trap": a centered
+    flex overlay whose panel is capped at 100vh clips top AND bottom on real
+    mobile browsers (100vh is the LARGE viewport; CDP emulation passes and is
+    NOT evidence). Pinned pattern in the shared OVERLAY_CSS: overlay
+    `overflow-y: auto` + `align-items: flex-start`; panel `margin: auto`;
+    100dvh cap with the 100vh fallback rule immediately before it; ONE
+    additive mobile padding block. Fix once, all three overlays benefit."""
+
+    OVERLAY_NEEDLE = ("#briefing-widget-overlay, #sources-widget-overlay, "
+                      "#cve-detail-overlay {")
+    PANEL_NEEDLE = ("#briefing-widget-panel, #sources-widget-panel, "
+                    "#cve-detail-panel {")
+    MOBILE_BLOCK = ("@media (max-width: 768px) { #briefing-widget-panel, "
+                    "#sources-widget-panel, #cve-detail-panel "
+                    "{ padding: 12px; } }")
+
+    def _rule_line(self, needle):
+        # startswith, not `in`: the mobile media block repeats the id list
+        lines = [ln.strip() for ln in page_shell.OVERLAY_CSS.splitlines()
+                 if ln.strip().startswith(needle)]
+        self.assertEqual(len(lines), 1, (needle, lines))
+        return lines[0]
+
+    def test_overlay_rule_scrolls_and_packs_to_top(self):
+        line = self._rule_line(self.OVERLAY_NEEDLE)
+        self.assertIn("align-items: flex-start;", line)
+        self.assertIn("overflow-y: auto;", line)
+        # the trap itself must stay gone from the overlay rule
+        self.assertNotIn("align-items: center", line)
+
+    def test_panel_rule_carries_auto_margins(self):
+        line = self._rule_line(self.PANEL_NEEDLE)
+        self.assertIn("margin: auto;", line)
+
+    def test_dvh_cap_follows_vh_fallback_immediately(self):
+        line = self._rule_line(self.PANEL_NEEDLE)
+        self.assertIn("max-height: calc(100vh - 24px); "
+                      "max-height: calc(100dvh - 24px);", line)
+
+    def test_mobile_padding_block_added_exactly_once(self):
+        # additive rule; the desktop (>=769px) base rules stay unpinned-altered
+        self.assertEqual(page_shell.OVERLAY_CSS.count(self.MOBILE_BLOCK), 1)
+
+    def test_rendered_page_carries_the_full_pattern(self):
+        html = render_html()
+        for needle in ("align-items: flex-start; justify-content: center; "
+                       "overflow-y: auto; }",
+                       "max-height: calc(100vh - 24px); "
+                       "max-height: calc(100dvh - 24px);",
+                       "margin: auto;",
+                       self.MOBILE_BLOCK):
+            self.assertIn(needle, html, needle)
 
 
 class TestShellGateFreshBuild(unittest.TestCase):

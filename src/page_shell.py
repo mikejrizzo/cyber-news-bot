@@ -134,14 +134,23 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
 # pattern; only the panel-specific rules sit in the per-widget CSS below.
 # The CVE detail ids are selector extensions only — OVERLAY_CSS itself lives
 # inside the stripped widget markers, so the design guard never sees them.
+# Mobile-safe centering (references/responsive-verification.md "Overlay chrome
+# trap"): a centered flex overlay whose panel is capped at 100vh clips top AND
+# bottom on real mobile browsers (100vh is the LARGE viewport; CDP emulation
+# cannot see this). Pattern: overlay scrolls (overflow-y: auto) and packs to
+# flex-start; the panel carries margin: auto so it centers when it fits and
+# scrolls fully visible when it does not; the cap is 100dvh (live viewport)
+# with the 100vh rule kept immediately before it as the older-browser fallback.
 OVERLAY_CSS = """
         /* shared briefing overlay chrome (panel z-index 1100) */
-        #briefing-widget-overlay, #sources-widget-overlay, #cve-detail-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: center; justify-content: center; }
+        #briefing-widget-overlay, #sources-widget-overlay, #cve-detail-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1100; background: rgba(0, 0, 0, 0.72); display: none; align-items: flex-start; justify-content: center; overflow-y: auto; }
         #briefing-widget-overlay.open, #sources-widget-overlay.open, #cve-detail-overlay.open { display: flex; }
-        #briefing-widget-panel, #sources-widget-panel, #cve-detail-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); max-height: calc(100vh - 24px); overflow-y: auto; font-family: 'Rajdhani', sans-serif; color: #ccc; }
+        #briefing-widget-panel, #sources-widget-panel, #cve-detail-panel { background: rgba(5, 5, 5, 0.97); border: 1px solid #00B2FF; box-shadow: 0 0 32px rgba(0, 178, 255, 0.25); padding: 20px; max-width: calc(100vw - 32px); max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; margin: auto; font-family: 'Rajdhani', sans-serif; color: #ccc; }
         .bw-titlebar, .sw-titlebar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
         .bw-titlebar span, .sw-titlebar span { font-family: 'Orbitron', sans-serif; font-size: 0.8rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 2px; }
         #bw-close, #sources-close, #cve-detail-close { background: transparent; border: 1px solid #FF5E00; color: #FF5E00; cursor: pointer; padding: 2px 9px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; transition: 0.3s; }
+        /* mobile: thinner panels; desktop (>=769px) look unchanged */
+        @media (max-width: 768px) { #briefing-widget-panel, #sources-widget-panel, #cve-detail-panel { padding: 12px; } }
 """
 
 WIDGET_CSS = """
