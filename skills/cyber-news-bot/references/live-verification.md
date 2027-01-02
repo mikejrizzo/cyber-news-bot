@@ -10,6 +10,7 @@ Verify a change touching gather/publish in a throwaway checkout: the repo's real
    python3 src/gather.py               # real network run, writes only "$LIVE"/data
    ```
    Shell gotcha: bare words starting with `=` abort zsh `&&` chains (`echo ==DONE==` triggers `=cmd` expansion and the real command never starts — the exit code reflects the echo, not your work). Quote markers or use `-- DONE --`.
+If the sandbox is a `git clone` instead of a copy, it has no `data/` (gitignored). Before v0.4.0 `bot.py` crashed in its final `state.save_state` AFTER staging, validating, and deleting the staged file — the run looked like a validation failure but wasn't (`mkdir -p data` right after cloning was the workaround). Since 0.4.0 `save_state` creates the parent dir itself, so fresh clones run cleanly; still `mkdir -p data` if testing a pre-0.4.0 checkout.
 2. Verify invariants in the copy, not just exit code: `data/cves.json` written with today's `cve_date`; CVE-source articles ABSENT from the pool (`grep -c '"source": "NVD"' data/articles_pool.json` → 0); per-source statuses in `gather_report.json`; severity distribution plausible (`grep -o '"severity": "[^"]*"' data/cves.json | sort | uniq -c`).
 3. Throwaway publish sandbox — the bare origin is pointed at `main` via `symbolic-ref` so no orchestrator-side `git push` is ever needed (that trips remote-write guards; the pipeline pushes internally in its own subprocesses):
    ```
