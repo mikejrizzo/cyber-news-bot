@@ -177,7 +177,7 @@ The workflow skill lives at `skills/cyber-news-bot/SKILL.md` — install it per 
 |------|------|
 | `config.example.yaml` | Committed template; copy to `config.yaml` on first run. |
 | `config.yaml` | **Local-only (gitignored, never committed).** `schedule`, `template` (`cyberpunk-neon`), `min_stories` (default 6), `publish_repo`, `auto_publish` (default true), `logging`, `log_retention_days` (default 7). **Sources do NOT live here.** Parsed by a hand-rolled mini-parser: flat scalars and lists of maps only. |
-| `sources.yaml` | The single source list: `name`/`url`/`feed` per outlet, each feed live-verified; every source MUST carry a working feed (`gather.py` is its only consumer). |
+| `sources.yaml` | The single source list: `name`/`url`/`feed` per outlet, each feed live-verified; every source MUST carry a working feed (`gather.py` is its only consumer). Non-RSS sources are dispatched by a marker inside the `feed:` URL — CISA KEV (JSON catalog) and the NVD CVE API; re-verify any change with `python3 skills/cyber-news-bot/scripts/feed_probe.py sources.yaml`. |
 | `data/clusters_YYYY-MM-DD.json` | Agent-authored day file: `headline`, grounded 1–3 sentence `summary`, `source_ids` (pool ids only), optional `importance` + required `importance_rationale`. |
 | `data/` | Runtime artifacts (gitignored): pool, feed-health report, `seen_urls.json`, `.state.json` (window + `pool_date`, drives same-day append), day clusters, `cves.json`, `cve_annotations.json`. Deleting it resets dedupe and the window default. |
 | `logs/` | One append-only `YYYY-MM-DD.log` per local day (gitignored); safe to delete, nothing reads it back. |
