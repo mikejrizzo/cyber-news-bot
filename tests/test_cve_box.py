@@ -273,6 +273,143 @@ class TestLoadCveData(unittest.TestCase):
         self.assertIn("cves", err.getvalue())
 
 
+ANNOTATIONS_PATH = _HERE / "fixtures" / "cve_annotations_sample.json"
+
+
+def merged_cve_data():
+    """SAMPLE with the fixture sidecar merged, exactly like bot.main() does."""
+    data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    bot.merge_cve_annotations(data,
+                              bot.load_cve_annotations(str(ANNOTATIONS_PATH)))
+    return data
+
+
+def payload_from(html_text):
+    raw = re.search(
+        r'<script type="application/json" id="cve-data">(.*?)</script>',
+        html_text, re.S).group(1)
+    return json.loads(raw)
+
+
+class TestCveAnnotations(unittest.TestCase):
+    """Sidecar contract: agent-authored data/cve_annotations.json merged by
+    bot.py into the CVE records; renderer shows Vendor/Product + N/A."""
+
+    def setUp(self):
+        self.html = render_html(cve_data=merged_cve_data())
+        self.block = cve_block(self.html)
+
+    def test_bullets_show_merged_vendor_and_product(self):
+        self.assertIn("Vendor: Acme, Product: Widget", self.block)
+        # vendor-only annotation: product falls back to N/A
+        self.assertIn("Vendor: EdgeNX, Product: N/A", self.block)
+        # both null: both fall back to N/A
+        self.assertIn("Vendor: N/A, Product: N/A", self.block)
+        # every bullet carries the merged span
+        self.assertEqual(self.block.count('class="cve-vp"'), 7)
+
+    def test_bullets_fall_back_to_na_without_annotations(self):
+        # no annotations merged (file absent ⇒ None): every field is N/A
+        block = cve_block(render_html())
+        self.assertEqual(block.count("Vendor: N/A, Product: N/A"), 7)
+        self.assertNotIn("Vendor: Acme", block)
+
+    def test_merge_trims_caps_and_stringifies(self):
+        data = {"cves": {"CVE-1": {"id": "CVE-1"},
+                         "CVE-2": {"id": "CVE-2"}}}
+        bot.merge_cve_annotations(data, {
+            "CVE-1": {"vendor": "  Acme  ", "product": "x" * 200},
+            "CVE-2": {"vendor": "   ", "product": ""}})
+        self.assertEqual(data["cves"]["CVE-1"]["vendor"], "Acme")
+        self.assertEqual(len(data["cves"]["CVE-1"]["product"]), 120)
+        self.assertEqual(data["cves"]["CVE-2"]["vendor"], "N/A")
+        self.assertEqual(data["cves"]["CVE-2"]["product"], "N/A")
+
+    def test_payload_includes_vendor_product_never_raw(self):
+        payload = payload_from(self.html)
+        self.assertEqual(sorted(payload), sorted(SAMPLE["cves"]))
+        for record in payload.values():
+            self.assertIn("vendor", record)
+            self.assertIn("product", record)
+            self.assertNotIn("raw", record)
+        self.assertEqual(payload["CVE-2026-1001"]["vendor"], "Acme")
+        self.assertEqual(payload["CVE-2026-1002"]["product"], "N/A")
+
+    def test_script_annotation_never_rendered_raw(self):
+        # bullet escapes the value; the payload replaces "<" with \u003c, so
+        # the raw tag must not appear anywhere on the page.
+        self.assertIn("Vendor: &lt;script&gt;alert(1)&lt;/script&gt;",
+                      self.block)
+        self.assertNotIn("<script>alert(1)", self.html)
+
+    def test_missing_annotations_file_is_none_not_an_error(self):
+        self.assertIsNone(bot.load_cve_annotations("/nonexistent/anns.json"))
+
+    def _bad_annotations(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "cve_annotations.json"
+            bad.write_text(text, encoding="utf-8")
+            with self.assertRaises(bot.BotError) as caught:
+                bot.load_cve_annotations(str(bad))
+            self.assertIn(str(bad), str(caught.exception))  # path in message
+
+    def test_malformed_json_or_shape_raises_boterror(self):
+        self._bad_annotations("{ not json")          # malformed JSON
+        self._bad_annotations("[]")                  # non-object payload
+        self._bad_annotations('{"CVE-1": "Acme"}')   # record not an object
+        # present-but-not-string-or-null value
+        self._bad_annotations('{"CVE-1": {"vendor": 7}}')
+
+    def test_cli_malformed_annotations_exits_2(self):
+        tmp = Path(tempfile.mkdtemp())
+        old_state = bot.STATE_PATH
+        bot.STATE_PATH = str(tmp / ".state.json")
+        self.addCleanup(setattr, bot, "STATE_PATH", old_state)
+        config = tmp / "config.yaml"
+        config.write_text('template: "cyberpunk-neon"\nmin_stories: 6\n',
+                          encoding="utf-8")
+        clusters_path = write_json(tmp, "clusters.json",
+                                   make_clusters([["a001"], ["a002"], ["a003"],
+                                                  ["a004"], ["a005"], ["a006"]]))
+        pool_path = write_json(tmp, "pool.json", make_pool())
+        bad = tmp / "cve_annotations.json"
+        bad.write_text("[]", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = bot.main(["--clusters", str(clusters_path),
+                             "--pool", str(pool_path),
+                             "--config", str(config),
+                             "--cves", str(FIXTURE_PATH),
+                             "--cve-annotations", str(bad), "--dry-run"],
+                            out_dir=tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("annotations", err.getvalue())
+
+    def test_cli_end_to_end_with_sidecar_stages_ok(self):
+        # the wiring: real fixtures through main(), exit 0 + merged content
+        tmp = Path(tempfile.mkdtemp())
+        old_state = bot.STATE_PATH
+        bot.STATE_PATH = str(tmp / ".state.json")
+        self.addCleanup(setattr, bot, "STATE_PATH", old_state)
+        config = tmp / "config.yaml"
+        config.write_text('template: "cyberpunk-neon"\nmin_stories: 6\n',
+                          encoding="utf-8")
+        clusters_path = write_json(tmp, "clusters.json",
+                                   make_clusters([["a001"], ["a002"], ["a003"],
+                                                  ["a004"], ["a005"], ["a006"]]))
+        pool_path = write_json(tmp, "pool.json", make_pool())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = bot.main(["--clusters", str(clusters_path),
+                             "--pool", str(pool_path),
+                             "--config", str(config),
+                             "--cves", str(FIXTURE_PATH),
+                             "--cve-annotations", str(ANNOTATIONS_PATH),
+                             "--dry-run"], out_dir=tmp)
+        self.assertEqual(code, 0)
+        self.assertIn("STAGED VALIDATION PASSED", out.getvalue())
+
+
 class TestFailedFeedStatus(unittest.TestCase):
     def test_collector_labels_ok_failed_and_dash(self):
         with tempfile.TemporaryDirectory() as tmp:

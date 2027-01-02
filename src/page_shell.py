@@ -463,6 +463,7 @@ CVE_BOX_CSS = """
         .cve-id { font-family: 'Orbitron', sans-serif; font-size: 0.75rem; color: #fff; white-space: nowrap; }
         .cve-score { font-family: 'Orbitron', sans-serif; font-size: 0.7rem; text-align: center; padding: 1px 6px; border: 1px solid currentColor; }
         .cve-desc { color: #ccc; font-size: 0.9rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .cve-vp { font-family: 'Rajdhani', sans-serif; font-size: 0.7rem; color: #00B2FF; opacity: 0.85; margin-left: 6px; white-space: nowrap; }
         .cve-empty { color: #888; font-size: 0.9rem; padding: 8px 0 4px 0; }
         #cve-detail-panel { width: 640px; }
         .cve-detail-label { font-family: 'Orbitron', sans-serif; font-size: 0.6rem; color: #00B2FF; text-transform: uppercase; letter-spacing: 1px; margin: 12px 0 2px 0; }
@@ -527,6 +528,8 @@ CVE_BOX_JS = r"""
             tr("Published", show(record.published)) +
             tr("Last Modified", show(record.last_modified)) +
             tr("Source", show(record.source_identifier)) +
+            tr("Vendor", show(record.vendor)) +
+            tr("Product", show(record.product)) +
             tr("Description", show(record.description)));
         document.getElementById("cve-detail-cvss").innerHTML = table(
             tr("Version", show(cvss.version)) +
@@ -595,6 +598,21 @@ def _cve_score(record):
     return score
 
 
+CVE_VP_FALLBACK = "N/A"
+CVE_VP_MAX_LEN = 120
+
+
+def cve_vp_value(value):
+    """Normalize one vendor/product annotation value for display and payload:
+    "N/A" when absent, null, empty, or whitespace; trimmed; capped at 120
+    chars. Idempotent on already-merged strings, so the renderer normalizes
+    whether or not bot.py's merge step ran on this record."""
+    if value is None:
+        return CVE_VP_FALLBACK
+    text = str(value).strip()
+    return text[:CVE_VP_MAX_LEN] if text else CVE_VP_FALLBACK
+
+
 def build_cve_block(cve_data):
     """Render the CVE box for one cves.json payload; returns "" when the
     dataset is absent, so a build without data/cves.json matches today's."""
@@ -610,7 +628,11 @@ def build_cve_block(cve_data):
         if not isinstance(record, dict):
             continue
         groups[_cve_group(record)].append((cid, record))
-        payload[cid] = {k: v for k, v in record.items() if k != "raw"}
+        entry = {k: v for k, v in record.items() if k != "raw"}
+        # Merged vendor/product strings ride in the payload too (never raw).
+        entry["vendor"] = cve_vp_value(record.get("vendor"))
+        entry["product"] = cve_vp_value(record.get("product"))
+        payload[cid] = entry
 
     if cves:
         body = ""
@@ -636,9 +658,12 @@ def build_cve_block(cve_data):
                     '<li class="cve-item" data-cve="{cid}" title="{desc}">'
                     '<span class="cve-id">{cid}</span> '
                     '<span class="cve-score" style="color: {color};">{score}</span>'
+                    '<span class="cve-vp">Vendor: {vendor}, Product: {product}</span>'
                     '<ul><li class="cve-desc">{desc}</li></ul>'
                     "</li>").format(cid=html.escape(cid), desc=description,
-                                    color=color, score=str(score) if score is not None else "&mdash;")
+                                    color=color, score=str(score) if score is not None else "&mdash;",
+                                    vendor=html.escape(cve_vp_value(record.get("vendor"))),
+                                    product=html.escape(cve_vp_value(record.get("product"))))
             body += ('<details class="cve-group"><summary>'
                      '<span style="color: {color};">{sev} ({count})</span>'
                      '</summary><ul class="cve-list">{items}</ul></details>').format(

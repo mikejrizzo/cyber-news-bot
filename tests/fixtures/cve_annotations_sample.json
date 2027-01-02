@@ -1,0 +1,31 @@
+{
+  "CVE-2026-1001": {
+    "vendor": "Acme",
+    "product": "Widget"
+  },
+  "CVE-2026-1002": {
+    "vendor": "EdgeNX",
+    "product": null
+  },
+  "CVE-2026-1003": {
+    "vendor": null,
+    "product": null
+  },
+  "CVE-2026-1004": {
+    "vendor": "<script>alert(1)</script>",
+    "product": "ConfigMonitor"
+  },
+  "CVE-2026-1005": {
+    "vendor": "PixelSoft",
+    "product": "PhotoVault",
+    "confidence": "high"
+  },
+  "CVE-2026-1007": {
+    "vendor": "KernelEx Project",
+    "product": "KernelEx"
+  },
+  "CVE-2099-0001": {
+    "vendor": "Unknown Corp",
+    "product": "Ghost"
+  }
+}

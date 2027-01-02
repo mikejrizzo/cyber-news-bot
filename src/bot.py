@@ -51,7 +51,7 @@ from config import (ConfigError, auto_publish_enabled, load_config,
 # Presentation layer (template, widgets, SOURCES LIST collector);
 # build_html/TEMPLATES are re-exported so callers keep importing bot.
 from page_shell import (DATA_DIR, DEFAULT_POOL, TEMPLATES, build_html,
-                        collect_sources_data)
+                        collect_sources_data, cve_vp_value)
 
 REPO_DIR = Path(__file__).resolve().parent.parent  # repo root (this file lives in src/)
 CONFIG_PATH = str(REPO_DIR / "config.yaml")
@@ -189,6 +189,53 @@ def load_cve_data(path):
     if not isinstance(data, dict):
         raise BotError("cves file must contain a JSON object: {}".format(path))
     return data
+
+
+def load_cve_annotations(path):
+    """Read the agent-authored vendor/product sidecar (data/cve_annotations.json
+    contract: {CVE-ID: {vendor: str|null, product: str|null}}; unknown keys
+    ignored). Like load_cve_data, a missing file is NOT an error: it returns
+    None and every CVE field renders as N/A. Malformed JSON, a non-object
+    payload, a record that is not an object, or a vendor/product present but
+    not a string or null fails closed (BotError, exit 2)."""
+    if not os.path.exists(path):
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise BotError("cve annotations file not readable: {} ({})".format(path, exc))
+    except ValueError as exc:
+        raise BotError("cve annotations file is not valid JSON: {} ({})".format(path, exc))
+    if not isinstance(data, dict):
+        raise BotError("cve annotations file must contain a JSON object: {}".format(path))
+    for cid, record in data.items():
+        if not isinstance(record, dict):
+            raise BotError("cve annotations record for {} must be a JSON "
+                           "object: {}".format(cid, path))
+        for field in ("vendor", "product"):
+            if field in record and not isinstance(record[field], (str, type(None))):
+                raise BotError("cve annotations record for {}: {} must be a "
+                               "string or null: {}".format(cid, field, path))
+    return data
+
+
+def merge_cve_annotations(cve_data, annotations):
+    """Attach merged vendor/product strings to each CVE record in place (the
+    sidecar is the agent's judgement; the merge stays deterministic). Values
+    arrive validated; cve_vp_value() stringifies, trims, caps at 120 chars and
+    falls back to N/A, so after the merge every record's vendor/product is a
+    non-empty string."""
+    cves = cve_data.get("cves")
+    if not isinstance(cves, dict):
+        return
+    for cid, record in cves.items():
+        if not isinstance(record, dict):
+            continue
+        annotation = annotations.get(cid)
+        vendor = annotation.get("vendor") if annotation else None
+        product = annotation.get("product") if annotation else None
+        record["vendor"] = cve_vp_value(vendor)
+        record["product"] = cve_vp_value(product)
 
 
 # ------------------------------------------------------------- validation
@@ -756,6 +803,11 @@ def main(argv=None, out_dir=None):
                         help="CVE dataset JSON for the CVE box (default: "
                              "data/cves.json; a missing file renders the page "
                              "without the box)")
+    parser.add_argument("--cve-annotations",
+                        default=str(DATA_DIR / "cve_annotations.json"),
+                        help="agent-authored CVE vendor/product sidecar JSON "
+                             "(default: data/cve_annotations.json; a missing "
+                             "file renders every vendor/product as N/A)")
     parser.add_argument("--config", default=CONFIG_PATH,
                         help="config.yaml path (default: project config)")
     parser.add_argument("--date", default=None,
@@ -786,6 +838,9 @@ def main(argv=None, out_dir=None):
         clusters = load_clusters(args.clusters)
         pool_index = load_pool(args.pool)
         cve_data = load_cve_data(args.cves)
+        if cve_data is not None:
+            merge_cve_annotations(cve_data,
+                                  load_cve_annotations(args.cve_annotations) or {})
         template = get_template(config.get("template") or "cyberpunk-neon")
         resolved, errors = validate_and_resolve(clusters, pool_index)
         errors = errors + validate_importance(clusters)
