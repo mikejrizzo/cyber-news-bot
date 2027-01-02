@@ -56,9 +56,12 @@ def _display_status(raw_status):
 
 def collect_sources_data(pool_path=DEFAULT_POOL,
                          sources_yaml_path=SOURCES_YAML_PATH,
-                         gather_report_path=GATHER_REPORT_PATH):
+                         gather_report_path=GATHER_REPORT_PATH,
+                         cves_path=None):
     """Rows for the SOURCES LIST widget: every source queried in sources.yaml
-    (with its category), how many articles it contributed to the pool, and
+    (with its category), how many items it contributed (articles to the pool;
+    CVE-native sources — feed URL carrying gather.NVD_API_MARKER — instead
+    count the day's records in cves.json, which never enters the pool), and
     its fetch status from gather_report.json as "OK" or "Failed" ("—" when
     the report is missing or the source is absent from it). Missing/unreadable
     inputs degrade to count 0 / status "—" — this never raises. Order follows
@@ -71,6 +74,8 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
     except (OSError, ValueError, KeyError):
         categories = {}
     counts = {}
+    if cves_path is None:
+        cves_path = str(DATA_DIR / "cves.json")
     pool = _read_json_or_none(pool_path)
     articles = pool.get("articles") if isinstance(pool, dict) else None
     for article in articles or []:
@@ -82,6 +87,22 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
     for entry in entries or []:
         if isinstance(entry, dict) and entry.get("name"):
             status_by_name[entry["name"]] = _display_status(entry.get("status"))
+    # CVE-native sources (feed marked with gather.NVD_API_MARKER) contribute
+    # records to data/cves.json, never the pool: their count is the day's CVE
+    # dataset size. Read only when such a source exists, so pages without one
+    # never touch the file; missing/malformed input degrades to 0.
+    cve_names = set()
+    for items in categories.values():
+        for source in items or []:
+            if isinstance(source, dict) and gather.NVD_API_MARKER in (
+                    source.get("feed") or ""):
+                cve_names.add(source.get("name"))
+    cve_total = 0
+    if cve_names:
+        cves_doc = _read_json_or_none(cves_path)
+        cve_map = cves_doc.get("cves") if isinstance(cves_doc, dict) else None
+        if isinstance(cve_map, dict):
+            cve_total = len(cve_map)
     rows = []
     seen = set()
     for category, items in categories.items():
@@ -91,7 +112,8 @@ def collect_sources_data(pool_path=DEFAULT_POOL,
                 continue
             seen.add(name)
             rows.append({"name": name, "category": category,
-                         "count": counts.get(name, 0),
+                         "count": cve_total if name in cve_names
+                         else counts.get(name, 0),
                          "status": status_by_name.get(name, "—")})
     for name in sorted(counts):
         if name not in seen:
@@ -336,7 +358,7 @@ SOURCES_WIDGET_CSS = """
 SOURCES_WIDGET_HTML = """    <div id="sources-widget-overlay">
         <div id="sources-widget-panel">
             <div class="sw-titlebar"><span>Sources List</span><button id="sources-close" type="button">✕</button></div>
-            <div class="sw-head"><span>Source</span><span>Category</span><span>Articles</span><span>Feed</span></div>
+            <div class="sw-head"><span>Source</span><span>Category</span><span>Items</span><span>Feed</span></div>
             <div id="sources-rows"></div>
         </div>
     </div>"""
@@ -350,8 +372,8 @@ SOURCES_WIDGET_JS = r"""
     var rendered = false;
 
     // load() renders the build-time rows JSON (script#sources-data) once:
-    // NAME | CATEGORY | ARTICLES FROM THE POOL | FEED STATUS (OK / Failed,
-    // "—" = unknown).
+    // NAME | CATEGORY | ITEMS (pool articles; CVE sources count their
+    // day's cves.json records) | FEED STATUS (OK / Failed, "—" = unknown).
     function load() {
         if (rendered) { return; }
         rendered = true;

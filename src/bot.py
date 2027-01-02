@@ -835,7 +835,8 @@ def main(argv=None, out_dir=None):
     _run_at, html = build_page(
         template, resolved, config, date_str, stage_root,
         datetime.now(timezone.utc),
-        sources_data=collect_sources_data(pool_path=args.pool),
+        sources_data=collect_sources_data(pool_path=args.pool,
+                                          cves_path=args.cves),
         cve_data=cve_data)
     story_count = len(resolved)
     if args.publish:

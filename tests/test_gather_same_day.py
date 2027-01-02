@@ -79,6 +79,10 @@ class SameDayFixture(unittest.TestCase):
         self.err = io.StringIO()
         self._old_fetch = gather.fetch_feed
         self.addCleanup(setattr, gather, "fetch_feed", self._old_fetch)
+        self._old_retry_delay = gather.NVD_RETRY_DELAY_S
+        self.addCleanup(setattr, gather, "NVD_RETRY_DELAY_S",
+                        self._old_retry_delay)
+        gather.NVD_RETRY_DELAY_S = 0  # NVD retry path must never really sleep
         lines = ["sources:", "  news_sites:",
                  '    - name: "Alpha"',
                  '      url: "https://alpha.example.com"',
@@ -420,6 +424,10 @@ class TestCveDataset(SameDayFixture):
             raise urllib.error.URLError("HTTP 504: Gateway Timeout")
 
         gather.fetch_nvd_api = boom
+        # One article keeps the run publishable material: with an empty pool
+        # AND an empty CVE store the halt rules would exit 5 before cves.json
+        # is ever written, and this test is about day-store ownership instead.
+        self.feed_items = [TODAY_A]
         self.assertEqual(self.run_gather(), 0)
         row = self.nvd_row()
         self.assertEqual(row["status"], "error")

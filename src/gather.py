@@ -10,7 +10,12 @@ data/gather_report.json, then data/seen_urls.json is updated and
 last_successful_run plus pool_date recorded in data/.state.json (unless
 --keep-state, which reads state for dedupe/windowing but writes neither,
 CVE dataset included). A source with a missing/null feed is an error, not
-a skip. Per-source errors are reported, never fatal (exit 0).
+a skip. Per-source errors are reported, never fatal (exit 0). Two halt
+rules fail the whole run BEFORE any data write, writing only
+gather_report.json: exit 4 when every source failed (full outage), exit 5
+when the run has no report material (empty pool AND empty day CVE store;
+same-day-append with an existing pool and CVE-only days are fine). The
+NVD feed gets one retry after NVD_RETRY_DELAY_S on a transient failure.
 
 Same-day auto-append (no flag): a normal run that finds pool_date in
 .state.json equal to today's local date (and a parseable pool on disk)
@@ -28,6 +33,7 @@ import html as html_mod
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -62,6 +68,11 @@ KEV_FEED_MARKER = "known_exploited_vulnerabilities.json"
 # whose records go to the day-scoped data/cves.json — never the pool.
 NVD_API_MARKER = "services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_PAGE_SIZE = 2000  # API 2.0 max results per request
+# One throttled or failing NVD response gets exactly one retry after this
+# delay: the API rate-limits (429 without a key, occasional 5xx), and an
+# immediate retry would just trip the same limit. Tests monkeypatch to 0.
+NVD_RETRY_DELAY_S = 10
+NVD_RETRY_STATUSES = (429, 500, 502, 503, 504)
 
 
 # ---------------------------------------------------------------- yaml parser
@@ -409,10 +420,34 @@ def fetch_feed(url):
         return resp.read()
 
 
-def fetch_source(name, feed_url, now_dt, start_dt):
+def _warn(logger, message):
+    """WARNING-level gather line. logutil.GatherLogger (frozen) knows only
+    info/error, so warnings go straight through logutil.log_line with the
+    logger's own directory, enabled flag and clock; a missing or foreign
+    logger (direct unit-test calls) drops the line instead of raising."""
+    log_dir = getattr(logger, "_log_dir", None)
+    if log_dir is None or not getattr(logger, "_enabled", False):
+        return
+    now_fn = getattr(logger, "_now", None)
+    logutil.log_line(log_dir, "WARNING", message, now_fn() if now_fn else None)
+
+
+def _nvd_retryable(exc):
+    """Transient NVD failure worth exactly one retry: an HTTPError with a
+    retry status, or a transport error/timeout (urlopen wraps transport
+    failures in URLError; a stalled read leaks socket.timeout)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in NVD_RETRY_STATUSES
+    return isinstance(exc, (urllib.error.URLError, socket.timeout, OSError))
+
+
+def fetch_source(name, feed_url, now_dt, start_dt, logger=None):
     """Fetch + parse one source. Returns (status, count, articles, error).
     For an NVD-marked feed the third slot carries CVE records, not
-    articles; the collect loop dispatches on the feed marker."""
+    articles; the collect loop dispatches on the feed marker. A transient
+    NVD failure logs one WARNING and retries once after NVD_RETRY_DELAY_S;
+    any other failure — or a second failure — returns the ordinary error
+    path, so exactly one ERROR line is logged for the source downstream."""
     if not feed_url:
         return "error", 0, [], "no feed configured for source {}".format(name)
     if NVD_API_MARKER in feed_url:
@@ -420,7 +455,18 @@ def fetch_source(name, feed_url, now_dt, start_dt):
             vulns = fetch_nvd_api(feed_url, start_dt, now_dt)
             records = build_cve_records(vulns, now_dt, start_dt)
         except Exception as exc:
-            return "error", 0, [], _fetch_error(exc)
+            if not _nvd_retryable(exc):
+                return "error", 0, [], _fetch_error(exc)
+            _warn(logger, "gather source={} phase=fetch retry=1 delay_s={} "
+                  "error={}".format(name, NVD_RETRY_DELAY_S, _fetch_error(exc)))
+            time.sleep(NVD_RETRY_DELAY_S)
+            try:
+                vulns = fetch_nvd_api(feed_url, start_dt, now_dt)
+                records = build_cve_records(vulns, now_dt, start_dt)
+            except Exception as exc2:
+                return "error", 0, [], _fetch_error(exc2)
+            if logger is not None:
+                logger.info("gather source={} phase=fetch retried=1".format(name))
         return "ok", len(records), records, None
     try:
         raw = fetch_feed(feed_url)
@@ -471,12 +517,25 @@ def _fetch_error(exc):
     return "{}:{} | {}".format(type(exc).__name__, extra, body_part)
 
 
-def _timed_fetch(name, feed_url, now_dt, start_dt):
+def _timed_fetch(name, feed_url, now_dt, start_dt, logger=None):
     """fetch_source wrapper adding elapsed_ms: (status, count, articles,
-    error, elapsed_ms). Keeps fetch_source's pinned 4-tuple untouched."""
+    error, elapsed_ms). Keeps fetch_source's pinned 4-tuple untouched;
+    the logger only feeds the NVD retry WARNING."""
     started = time.monotonic()
-    status, count, articles, error = fetch_source(name, feed_url, now_dt, start_dt)
+    status, count, articles, error = fetch_source(
+        name, feed_url, now_dt, start_dt, logger=logger)
     return status, count, articles, error, int((time.monotonic() - started) * 1000)
+
+
+def _print_source_table(sources, results):
+    """Machine-parseable stdout per-source table (name, status, count, and
+    the error text when one landed). Printed on healthy AND halted runs."""
+    for src in sources:
+        status, count, _, error, _ = results[src.get("name")]
+        line = "{:<36} {:<8} {:>4}".format(src.get("name") or "?", status, count)
+        if error:
+            line += "  {}".format(error)
+        print(line)
 
 
 def load_app_config(path):
@@ -749,7 +808,7 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {pool.submit(_timed_fetch, s.get("name"), s.get("feed"),
-                               now_dt, start_dt): s for s in sources}
+                               now_dt, start_dt, logger): s for s in sources}
         for future in concurrent.futures.as_completed(futures):
             src = futures[future]
             name = src.get("name")
@@ -842,8 +901,65 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     else:
         pool_articles = assign_ids(kept)
 
+    # HALT rules. A run that produced nothing publishable must not masquerade
+    # as a healthy day. Evaluated BEFORE any data_dir write, in order:
+    #   all sources failed              -> exit 4 (full outage)
+    #   empty pool AND empty CVE store  -> exit 5 (no report material)
+    # A same-day-append with a non-empty pool on disk already has material
+    # and never halts on rule 2; an empty pool with CVE records renders a
+    # CVE-only page and likewise does not halt. A halted run writes ONLY
+    # gather_report.json — articles_pool.json, cves.json, seen_urls.json and
+    # .state.json stay untouched so the next run re-fetches the same window.
+    # --keep-state evaluates the same conditions; its halt writes the health
+    # report too (the report is not pipeline state).
+    statuses = [per_source[s.get("name")][0] for s in sources]
+    cve_count = len((cve_store or {}).get("cves") or {})
+    halt_reason = None
+    if sources and all(s == "error" for s in statuses):
+        halt_reason = "all_sources_failed"
+    elif (not pool_articles and not cve_count
+          and not (same_day and existing_pool)):
+        halt_reason = "no_report_material"
+
     data_dir.mkdir(parents=True, exist_ok=True)
     generated_at = iso_utc(now_dt)
+    report_json = json.dumps(
+        {"generated_at": generated_at, "lookback_hours": hours, "mode": mode,
+         "new_articles": len(kept),
+         "sources": [{"name": s.get("name"), "feed": s.get("feed"),
+                      "status": per_source[s.get("name")][0],
+                      "count": per_source[s.get("name")][1],
+                      "error": per_source[s.get("name")][4],
+                      "elapsed_ms": per_source[s.get("name")][5]}
+                     for s in sources]},
+        indent=2) + "\n"
+    contributing = len({a["source"] for a in kept})
+    pool_line = "POOL: {} articles from {}/{} sources".format(
+        len(pool_articles), contributing, len(sources))
+    if same_day:
+        pool_line += " ({} new this run)".format(len(kept))
+    if halt_reason:
+        exit_code = 4 if halt_reason == "all_sources_failed" else 5
+        elapsed_s = time.monotonic() - run_started
+        logger.error(
+            "gather phase=halt HALT reason={} pool={} cves={} ok={} err={} "
+            "new={}".format(halt_reason, len(pool_articles), cve_count,
+                            statuses.count("ok"), statuses.count("error"),
+                            len(kept)))
+        logger.info(
+            "END pool={} ok={} err={} new={} elapsed_s={:.1f} pool_file={} "
+            "report_file={} exit={}".format(
+                len(pool_articles), statuses.count("ok"),
+                statuses.count("error"), len(kept), elapsed_s,
+                data_dir / "articles_pool.json",
+                data_dir / "gather_report.json", exit_code))
+        logger.close()
+        (data_dir / "gather_report.json").write_text(report_json,
+                                                     encoding="utf-8")
+        _print_source_table(sources, results)
+        print(pool_line)
+        print("HALT: {}".format(halt_reason))
+        return exit_code
     if saw_cve_source and not keep_state:
         # Atomic: the dataset is a deliverable other steps may read while a
         # later run is merging (same reason state.py writes via os.replace).
@@ -851,16 +967,7 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
     (data_dir / "articles_pool.json").write_text(
         json.dumps({"generated_at": generated_at, "articles": pool_articles},
                    indent=2) + "\n", encoding="utf-8")
-    (data_dir / "gather_report.json").write_text(
-        json.dumps({"generated_at": generated_at, "lookback_hours": hours,
-                    "mode": mode, "new_articles": len(kept),
-                    "sources": [{"name": s.get("name"), "feed": s.get("feed"),
-                                 "status": per_source[s.get("name")][0],
-                                 "count": per_source[s.get("name")][1],
-                                 "error": per_source[s.get("name")][4],
-                                 "elapsed_ms": per_source[s.get("name")][5]}
-                                for s in sources]},
-                   indent=2) + "\n", encoding="utf-8")
+    (data_dir / "gather_report.json").write_text(report_json, encoding="utf-8")
     if keep_state:
         # Exploratory run: dedupe/windowing above still used the state, but
         # nothing is written back — pool URLs stay re-discoverable. Same-day
@@ -878,27 +985,17 @@ def run(config_path=DEFAULT_CONFIG, lookback_hours=None, force_full=False,
         state_data["pool_date"] = today
         state.save_state(state_path, state_data)
 
-    statuses = [per_source[s.get("name")][0] for s in sources]
+    contributing = len({a["source"] for a in kept})
     elapsed_s = time.monotonic() - run_started
     logger.info(
         "END pool={} ok={} err={} new={} elapsed_s={:.1f} pool_file={} "
-        "report_file={}".format(
+        "report_file={} exit=0".format(
             len(pool_articles), statuses.count("ok"), statuses.count("error"),
             len(kept), elapsed_s,
             data_dir / "articles_pool.json", data_dir / "gather_report.json"))
     logger.close()
 
-    contributing = len({a["source"] for a in kept})
-    for src in sources:
-        status, count, _, error, _ = results[src.get("name")]
-        line = "{:<36} {:<8} {:>4}".format(src.get("name") or "?", status, count)
-        if error:
-            line += "  {}".format(error)
-        print(line)
-    pool_line = "POOL: {} articles from {}/{} sources".format(
-        len(pool_articles), contributing, len(sources))
-    if same_day:
-        pool_line += " ({} new this run)".format(len(kept))
+    _print_source_table(sources, results)
     print(pool_line)
     if keep_state:
         print("NOTE: --keep-state: dedupe state left unchanged "

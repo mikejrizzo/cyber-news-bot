@@ -163,6 +163,10 @@ class RunFixture(unittest.TestCase):
         self.addCleanup(setattr, gather, "fetch_feed", self._old_fetch)
         self._old_nvd = gather.fetch_nvd_api
         self.addCleanup(setattr, gather, "fetch_nvd_api", self._old_nvd)
+        self._old_retry_delay = gather.NVD_RETRY_DELAY_S
+        self.addCleanup(setattr, gather, "NVD_RETRY_DELAY_S",
+                        self._old_retry_delay)
+        gather.NVD_RETRY_DELAY_S = 0  # NVD retry path must never really sleep
 
     def write_sources(self, entries):
         """entries: (name, feed_url_or_None) — None means feed: null."""
@@ -234,8 +238,10 @@ class TestRunLogging(RunFixture):
         self.write_sources([("Beta", ERR_URL)])
         self.write_app_config("logging: true\n")
         self.install_fake_fetch({ERR_URL: exc})
-        self.assertEqual(self.run_gather(progress=False), 0)
-        error_lines = [l for l in self.log_lines() if "ERROR gather" in l]
+        # Sole source failed -> halt rule 1 (exit 4); the ERROR line lands anyway.
+        self.assertEqual(self.run_gather(progress=False), 4)
+        error_lines = [l for l in self.log_lines() if "ERROR gather" in l
+                       and "phase=halt" not in l]
         self.assertEqual(len(error_lines), 1)
         line = error_lines[0]
         for needle in ("source=Beta", "GET " + ERR_URL,
@@ -249,8 +255,10 @@ class TestRunLogging(RunFixture):
         self.write_sources([("Gamma", URLERR_URL)])
         self.write_app_config("logging: true\n")
         self.install_fake_fetch({URLERR_URL: exc})
-        self.assertEqual(self.run_gather(progress=False), 0)
-        error_lines = [l for l in self.log_lines() if "ERROR gather" in l]
+        # Sole source failed -> halt rule 1 (exit 4); the ERROR line lands anyway.
+        self.assertEqual(self.run_gather(progress=False), 4)
+        error_lines = [l for l in self.log_lines() if "ERROR gather" in l
+                       and "phase=halt" not in l]
         self.assertEqual(len(error_lines), 1)
         line = error_lines[0]
         for needle in ("source=Gamma", "GET " + URLERR_URL,
